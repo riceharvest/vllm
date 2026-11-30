@@ -126,6 +126,8 @@ class FastCombineTag;
 template <int TM>
 class Bf16GemvTag;
 class ConvMixTag;
+class PairRmsNormTag;
+class BlendRmsNormTag;
 
 // Helper: 16-elem BF16 x NVFP4 dot using pre-decoded float2 LUT entries (reused across C_TILE tokens!)
 static inline float dot16_with_p(
@@ -1779,6 +1781,134 @@ at::Tensor inkling2_conv_mix_xe2(
   return out;
 }
 
+// ============================================================================
+// 10 & 11. Fused SYCL pair_rms_norm & blend_rms_norm for D=2304 (exact 256x9)
+// ============================================================================
+at::Tensor inkling2_pair_rms_norm_xe2(const at::Tensor& dest, const at::Tensor& message, double eps) {
+  const int64_t S = message.size(0);
+  const int64_t T = message.size(1);
+  const int64_t D = message.size(2);
+  TORCH_CHECK(D == 2304 && dest.scalar_type() == at::kFloat && message.scalar_type() == at::kFloat);
+  at::Tensor out = at::empty({S, T, 2 * D}, message.options().dtype(at::kBFloat16));
+  if (T == 0 || S == 0) return out;
+
+  const float* __restrict__ d_ptr = dest.data_ptr<float>();
+  const float* __restrict__ m_ptr = message.data_ptr<float>();
+  uint16_t* __restrict__ o_ptr = reinterpret_cast<uint16_t*>(out.data_ptr());
+  const int64_t s_dest = dest.stride(0);
+  const int T_i = static_cast<int>(T);
+  const float eps_f = static_cast<float>(eps);
+  constexpr int WG = 256;
+  constexpr int EPT = 9;
+
+  auto& q = at::xpu::getCurrentXPUStream(message.device().index()).queue();
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<PairRmsNormTag>(
+        sycl::nd_range<2>(
+            sycl::range<2>(static_cast<size_t>(S), static_cast<size_t>(T) * WG),
+            sycl::range<2>(1, WG)),
+        syclex::properties{syclex::sub_group_size<16>, intelex::grf_size<128>},
+        [=](sycl::nd_item<2> item) {
+          const int s = static_cast<int>(item.get_group(0));
+          const int t = static_cast<int>(item.get_group(1));
+          const int lid = static_cast<int>(item.get_local_id(1));
+          auto grp = item.get_group();
+
+          const float* dp = d_ptr + static_cast<int64_t>(s) * s_dest + static_cast<int64_t>(t) * 2304;
+          const float* mp = m_ptr + (static_cast<int64_t>(s) * T_i + t) * 2304;
+          float dv[EPT], mv[EPT];
+          float ds = 0.0f, ms = 0.0f;
+#pragma unroll
+          for (int j = 0; j < EPT; ++j) {
+            int c = j * WG + lid;
+            float a = dp[c], b = mp[c];
+            dv[j] = a; mv[j] = b;
+            ds = sycl::fma(a, a, ds);
+            ms = sycl::fma(b, b, ms);
+          }
+          float g_ds = sycl::reduce_over_group(grp, ds, sycl::plus<float>());
+          float g_ms = sycl::reduce_over_group(grp, ms, sycl::plus<float>());
+          float d_rstd = sycl::rsqrt(g_ds * (1.0f / 2304.0f) + eps_f);
+          float m_rstd = sycl::rsqrt(g_ms * (1.0f / 2304.0f) + eps_f);
+          uint16_t* op = o_ptr + (static_cast<int64_t>(s) * T_i + t) * 4608;
+#pragma unroll
+          for (int j = 0; j < EPT; ++j) {
+            int c = j * WG + lid;
+            op[c] = f32_to_bf16_rn(dv[j] * d_rstd);
+            op[2304 + c] = f32_to_bf16_rn(mv[j] * m_rstd);
+          }
+        });
+  });
+  return out;
+}
+
+at::Tensor inkling2_blend_rms_norm_xe2(
+    const at::Tensor& dest,
+    const at::Tensor& message,
+    const at::Tensor& gain_forget,
+    const at::Tensor& norm_weight,
+    double norm_eps) {
+  const int64_t S = message.size(0);
+  const int64_t T = message.size(1);
+  const int64_t D = message.size(2);
+  TORCH_CHECK(D == 2304 && dest.scalar_type() == at::kFloat && message.scalar_type() == at::kFloat);
+  at::Tensor out = at::empty({S, T, D}, message.options().dtype(at::kBFloat16));
+  if (T == 0 || S == 0) return out;
+
+  const float* __restrict__ d_ptr = dest.data_ptr<float>();
+  const float* __restrict__ m_ptr = message.data_ptr<float>();
+  const float* __restrict__ gf_ptr = gain_forget.data_ptr<float>();
+  const uint16_t* __restrict__ nw_ptr = reinterpret_cast<const uint16_t*>(norm_weight.data_ptr());
+  uint16_t* __restrict__ o_ptr = reinterpret_cast<uint16_t*>(out.data_ptr());
+  const int64_t s_dest = dest.stride(0);
+  const int64_t s_nw = norm_weight.stride(0);
+  const int T_i = static_cast<int>(T);
+  const float eps_f = static_cast<float>(norm_eps);
+  constexpr int WG = 256;
+  constexpr int EPT = 9;
+
+  auto& q = at::xpu::getCurrentXPUStream(message.device().index()).queue();
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<BlendRmsNormTag>(
+        sycl::nd_range<2>(
+            sycl::range<2>(static_cast<size_t>(S), static_cast<size_t>(T) * WG),
+            sycl::range<2>(1, WG)),
+        syclex::properties{syclex::sub_group_size<16>, intelex::grf_size<128>},
+        [=](sycl::nd_item<2> item) {
+          const int s = static_cast<int>(item.get_group(0));
+          const int t = static_cast<int>(item.get_group(1));
+          const int lid = static_cast<int>(item.get_local_id(1));
+          auto grp = item.get_group();
+
+          const int64_t row = static_cast<int64_t>(s) * T_i + t;
+          const float* dp = d_ptr + static_cast<int64_t>(s) * s_dest + static_cast<int64_t>(t) * 2304;
+          const float* mp = m_ptr + row * 2304;
+          const float* gfp = gf_ptr + row * 4608;
+          const uint16_t* nwp = nw_ptr + static_cast<int64_t>(s) * s_nw;
+          float xv[EPT];
+          float ss = 0.0f;
+#pragma unroll
+          for (int j = 0; j < EPT; ++j) {
+            int c = j * WG + lid;
+            float g = sycl::tanh(gfp[c]);
+            float f = sycl::tanh(gfp[2304 + c]);
+            float x = (1.0f - f) * dp[c] + g * mp[c];
+            xv[j] = x;
+            ss = sycl::fma(x, x, ss);
+          }
+          float g_ss = sycl::reduce_over_group(grp, ss, sycl::plus<float>());
+          float rstd = sycl::rsqrt(g_ss * (1.0f / 2304.0f) + eps_f);
+          uint16_t* op = o_ptr + row * 2304;
+#pragma unroll
+          for (int j = 0; j < EPT; ++j) {
+            int c = j * WG + lid;
+            op[c] = f32_to_bf16_rn((xv[j] * rstd) * bf16_to_f32(nwp[c]));
+          }
+        });
+  });
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fused_route", &inkling2_fused_route_xe2);
   m.def("nvfp4_w13_swiglu", &inkling2_nvfp4_w13_swiglu_xe2);
@@ -1789,4 +1919,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mxfp8_moe_grouped", &inkling2_mxfp8_moe_grouped_xe2);
   m.def("bf16_gemv", &inkling2_bf16_gemv_xe2);
   m.def("conv_mix", &inkling2_conv_mix_xe2);
+  m.def("pair_rms_norm", &inkling2_pair_rms_norm_xe2);
+  m.def("blend_rms_norm", &inkling2_blend_rms_norm_xe2);
 }

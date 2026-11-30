@@ -8,6 +8,11 @@ from vllm.triton_utils import tl, tldevice, triton
 
 from .norm import rsqrt
 
+try:
+    from .. import _inkling2_xe2 as _xe2
+except ImportError:
+    _xe2 = None
+
 
 @triton.jit
 def _pair_rms_norm_kernel(
@@ -39,6 +44,8 @@ def pair_rms_norm(dest: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     assert dest.shape == message.shape and message.is_contiguous()
     assert dest.stride(1) == d and dest.stride(2) == 1
     assert dest.dtype == message.dtype == torch.float32
+    if _xe2 is not None and d == 2304 and num_tokens > 0:
+        return _xe2.pair_rms_norm(dest, message, 1e-6)
     out = message.new_empty((num_streams, num_tokens, 2 * d), dtype=torch.bfloat16)
     if num_tokens:
         _pair_rms_norm_kernel[(num_streams, num_tokens)](
@@ -101,6 +108,13 @@ def blend_rms_norm(
     assert gain_forget.shape == (num_streams, num_tokens, 2 * d)
     assert gain_forget.is_contiguous() and gain_forget.dtype == torch.float32
     assert norm_weight.shape == (num_streams, d) and norm_weight.stride(1) == 1
+    if (
+        _xe2 is not None
+        and d == 2304
+        and num_tokens > 0
+        and norm_weight.dtype == torch.bfloat16
+    ):
+        return _xe2.blend_rms_norm(dest, message, gain_forget, norm_weight, norm_eps)
     out = message.new_empty((num_streams, num_tokens, d), dtype=torch.bfloat16)
     if num_tokens:
         _blend_rms_norm_kernel[(num_streams, num_tokens)](

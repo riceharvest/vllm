@@ -136,7 +136,7 @@ def plan_decode_attention(
     num_cus = max(num_compute_units(), 16)
     if is_local:
         if work <= (16 if max_query_len <= 2 else 8):
-            return min(triton.cdiv(rel_extent - 1, _FA4_BLOCK_N) + 1, 8)
+            return 8
         return 4 if work <= 16 else 2 if work <= 32 else 1
     return max(1, min(16, max(num_cus // max(work, 1), 1)))
 
@@ -238,24 +238,40 @@ def _rel_attention_kernel(
         n = n_lo + split + i * num_splits
         keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
         key_valid = keys < seqlen_k
-        page = tl.load(block_table + keys // PAGE, mask=key_valid, other=0)
-        kv_ptrs = (
-            page.to(tl.int64) * stride_kv_blk + (keys % PAGE) * stride_kv_slot + kv_off
-        )
+        if BLOCK_N <= PAGE and PAGE % BLOCK_N == 0:
+            blk_idx = (n * BLOCK_N) // PAGE
+            blk_off = (n * BLOCK_N) % PAGE
+            page = tl.load(block_table + blk_idx, mask=n * BLOCK_N < seqlen_k, other=0)
+            kv_base = (
+                page.to(tl.int64) * stride_kv_blk
+                + blk_off * stride_kv_slot
+                + kv_off
+            )
+            kv_ptrs = kv_base + tl.arange(0, BLOCK_N).to(tl.int64) * stride_kv_slot
+        else:
+            page = tl.load(block_table + keys // PAGE, mask=key_valid, other=0)
+            kv_ptrs = (
+                page.to(tl.int64) * stride_kv_blk
+                + (keys % PAGE) * stride_kv_slot
+                + kv_off
+            )
         k = tl.load(
-            K + kv_ptrs[None, :] + offs_d[:, None],
-            mask=key_valid[None, :],
+            K + kv_ptrs[:, None] + offs_d[None, :],
+            mask=key_valid[:, None],
             other=0.0,
         ).to(q.dtype)
-        s = tl.dot(q, k) * qk_scale
+        s = tl.dot(q, tl.trans(k)) * qk_scale
         dist = pos[:, None] - keys[None, :]
         visible = (dist >= 0) & key_valid[None, :]
         if WINDOW > 0:
             visible &= dist < WINDOW
         if not DRAFT:
-            in_extent = visible & (dist < E) & row_valid[:, None]
-            bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
-            s += bias.to(tl.float32) * LOG2E
+            if pos_lo - (n * BLOCK_N + BLOCK_N - 1) < E:
+                in_extent = visible & (dist < E) & row_valid[:, None]
+                bias = tl.load(
+                    rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0
+                )
+                s += bias.to(tl.float32) * LOG2E
         s = tl.where(visible, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -402,7 +418,8 @@ def rel_attention(
     sinks = q if sinks is None else sinks
     if lse is None:
         lse = out
-    block_m = _block_m(max_query_len, group)
+    block_m = min(_block_m(max_query_len, group), 32)
+    block_n = 32 if page % 32 == 0 else 64
     tokens_per_tile = block_m // group
     num_reqs = cache_seqlens.shape[0]
     grid = (
@@ -452,7 +469,7 @@ def rel_attention(
         DRAFT=draft,
         MODE=mode,
         BLOCK_M=block_m,
-        BLOCK_N=64,
+        BLOCK_N=block_n,
         num_warps=8 if block_m >= 128 else 4,
         num_stages=2,
     )

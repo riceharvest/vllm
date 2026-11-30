@@ -32,6 +32,11 @@ try:
 except ImportError:
     _xe2 = None
 
+try:
+    from . import _inkling2_cutlass_xe2 as _cutlass
+except ImportError:
+    _cutlass = None
+
 _XE2_DECODE_MAX_TOKENS = 16
 
 QuantFormat = Literal["nvfp4", "mxfp8"]
@@ -152,7 +157,50 @@ class Inkling2Experts(nn.Module):
             ids, weights, self.num_experts
         )
         num_rows = perm.numel()
-        if self.nvfp4:
+        use_cutlass = (
+            _cutlass is not None
+            and x.dtype == torch.bfloat16
+            and x.shape[1] % 32 == 0
+            and self.intermediate_size % 32 == 0
+        )
+        if use_cutlass:
+            rows_per_expert = (offsets[1:] - offsets[:-1]).to(torch.int32).contiguous()
+            x_sorted = x.index_select(0, (perm // self.topk).to(torch.int64)).contiguous()
+            if self.nvfp4:
+                gate_up = _cutlass.nvfp4_grouped_gemm(
+                    x_sorted,
+                    self.w13_weight,
+                    self.w13_weight_scale,
+                    self.w13_outer_scale,
+                    rows_per_expert,
+                )
+                del x_sorted
+                activated = swiglu(gate_up, sorted_gammas, self.gate_cap, self.up_cap)
+                del gate_up
+                down = _cutlass.nvfp4_grouped_gemm(
+                    activated,
+                    self.w2_weight,
+                    self.w2_weight_scale,
+                    self.w2_outer_scale,
+                    rows_per_expert,
+                )
+            else:
+                gate_up = _cutlass.mxfp8_grouped_gemm(
+                    x_sorted,
+                    self.w13_weight,
+                    self.w13_weight_scale,
+                    rows_per_expert,
+                )
+                del x_sorted
+                activated = swiglu(gate_up, sorted_gammas, self.gate_cap, self.up_cap)
+                del gate_up
+                down = _cutlass.mxfp8_grouped_gemm(
+                    activated,
+                    self.w2_weight,
+                    self.w2_weight_scale,
+                    rows_per_expert,
+                )
+        elif self.nvfp4:
             gate_up = grouped_gemm_nvfp4(
                 x,
                 self.w13_weight,
@@ -286,6 +334,20 @@ class Inkling2MoE(nn.Module):
                         experts.w2_weight_scale,
                         experts.w2_outer_scale,
                     )
+                elif _cutlass is not None:
+                    out = _cutlass.nvfp4_moe_decode(
+                        x,
+                        ids,
+                        weights,
+                        experts.w13_weight,
+                        experts.w13_weight_scale,
+                        experts.w13_outer_scale,
+                        experts.w2_weight,
+                        experts.w2_weight_scale,
+                        experts.w2_outer_scale,
+                        experts.gate_cap,
+                        experts.up_cap,
+                    )
                 else:
                     out = _xe2.nvfp4_moe_grouped(
                         x,
@@ -316,6 +378,18 @@ class Inkling2MoE(nn.Module):
                         ids,
                         experts.w2_weight,
                         experts.w2_weight_scale,
+                    )
+                elif _cutlass is not None:
+                    out = _cutlass.mxfp8_moe_decode(
+                        x,
+                        ids,
+                        weights,
+                        experts.w13_weight,
+                        experts.w13_weight_scale,
+                        experts.w2_weight,
+                        experts.w2_weight_scale,
+                        experts.gate_cap,
+                        experts.up_cap,
                     )
                 else:
                     out = _xe2.mxfp8_moe_grouped(
