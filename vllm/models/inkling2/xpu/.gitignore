@@ -1,0 +1,3 @@
+# Built AOT extension binary (rebuilt via csrc/build_xe2.sh)
+_inkling2_xe2*.so
+__pycache__/
