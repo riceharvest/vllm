@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ManifoldKV paged store and dequantization ops (CUDA, XPU, and CPU)."""
+"""ManifoldKV paged store and dequantization ops (fused Triton on CUDA/XPU + PyTorch fallback)."""
 from __future__ import annotations
 
 import torch
@@ -16,6 +16,125 @@ from vllm.v1.attention.ops.manifold.format import (
     slot_size,
     unpack_bits,
 )
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAVE_TRITON = True
+except Exception:
+    HAVE_TRITON = False
+
+
+if HAVE_TRITON:
+
+    @triton.jit
+    def _manifold_store_2b_kernel(
+        k_rot_ptr,  # (N, Hk, D) fp32
+        v_rot_ptr,  # (N, Hk, D) fp32
+        kv_cache_ptr,  # (total_slots, Hk, slot_size) uint8
+        slot_mapping_ptr,  # (N,) int64/int32
+        cb_ptr,  # (4,) fp32
+        thr_ptr,  # (3,) fp32
+        stride_kn,
+        stride_kh,
+        stride_vn,
+        stride_vh,
+        stride_cs,
+        stride_ch,
+        K_OFF: tl.constexpr,
+        KMU_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        VMU_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        INV_ONE_MINUS_DELTA: tl.constexpr,
+    ):
+        """Fused graph-safe 2-bit Lloyd-Max quantize + pack + scatter store (zero host sync)."""
+        pid_n = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
+        if slot < 0:
+            return
+
+        PACK_D: tl.constexpr = HEAD_DIM // 4
+        offs_p = tl.arange(0, PACK_D)
+
+        c0 = tl.load(cb_ptr + 0)
+        c1 = tl.load(cb_ptr + 1)
+        c2 = tl.load(cb_ptr + 2)
+        c3 = tl.load(cb_ptr + 3)
+        t0 = tl.load(thr_ptr + 0)
+        t1 = tl.load(thr_ptr + 1)
+        t2 = tl.load(thr_ptr + 2)
+
+        slot_base = kv_cache_ptr + slot * stride_cs + pid_h * stride_ch
+
+        # --- Keys (RMS-matched scale, 0 extra norm bytes) ---
+        kb = k_rot_ptr + pid_n * stride_kn + pid_h * stride_kh
+        x0 = tl.load(kb + offs_p * 4 + 0)
+        x1 = tl.load(kb + offs_p * 4 + 1)
+        x2 = tl.load(kb + offs_p * 4 + 2)
+        x3 = tl.load(kb + offs_p * 4 + 3)
+        mu = tl.sum(x0 + x1 + x2 + x3, axis=0) / HEAD_DIM
+        x0 -= mu
+        x1 -= mu
+        x2 -= mu
+        x3 -= mu
+        std = tl.sqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3, axis=0) / HEAD_DIM + 1e-12)
+        inv_std = 1.0 / std
+        z0 = x0 * inv_std
+        z1 = x1 * inv_std
+        z2 = x2 * inv_std
+        z3 = x3 * inv_std
+        q0 = (z0 >= t0).to(tl.uint32) + (z0 >= t1).to(tl.uint32) + (z0 >= t2).to(tl.uint32)
+        q1 = (z1 >= t0).to(tl.uint32) + (z1 >= t1).to(tl.uint32) + (z1 >= t2).to(tl.uint32)
+        q2 = (z2 >= t0).to(tl.uint32) + (z2 >= t1).to(tl.uint32) + (z2 >= t2).to(tl.uint32)
+        q3 = (z3 >= t0).to(tl.uint32) + (z3 >= t1).to(tl.uint32) + (z3 >= t2).to(tl.uint32)
+        qv0 = tl.where(q0 == 0, c0, tl.where(q0 == 1, c1, tl.where(q0 == 2, c2, c3)))
+        qv1 = tl.where(q1 == 0, c0, tl.where(q1 == 1, c1, tl.where(q1 == 2, c2, c3)))
+        qv2 = tl.where(q2 == 0, c0, tl.where(q2 == 1, c1, tl.where(q2 == 2, c2, c3)))
+        qv3 = tl.where(q3 == 0, c0, tl.where(q3 == 1, c1, tl.where(q3 == 2, c2, c3)))
+        q_rms = tl.sqrt(tl.sum(qv0 * qv0 + qv1 * qv1 + qv2 * qv2 + qv3 * qv3, axis=0) / HEAD_DIM + 1e-12)
+        k_sc = std / q_rms
+        packed_k = (q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)).to(tl.uint8)
+        tl.store(slot_base + K_OFF + offs_p, packed_k)
+        tl.store((slot_base + KMU_OFF).to(tl.pointer_type(tl.float16)), mu.to(tl.float16))
+        tl.store((slot_base + KSC_OFF).to(tl.pointer_type(tl.float16)), k_sc.to(tl.float16))
+
+        # --- Values (unbiased scale s_OLS / (1 - delta_2)) ---
+        vb = v_rot_ptr + pid_n * stride_vn + pid_h * stride_vh
+        y0 = tl.load(vb + offs_p * 4 + 0)
+        y1 = tl.load(vb + offs_p * 4 + 1)
+        y2 = tl.load(vb + offs_p * 4 + 2)
+        y3 = tl.load(vb + offs_p * 4 + 3)
+        vmu = tl.sum(y0 + y1 + y2 + y3, axis=0) / HEAD_DIM
+        y0 -= vmu
+        y1 -= vmu
+        y2 -= vmu
+        y3 -= vmu
+        vstd = tl.sqrt(tl.sum(y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3, axis=0) / HEAD_DIM + 1e-12)
+        inv_vstd = 1.0 / vstd
+        vz0 = y0 * inv_vstd
+        vz1 = y1 * inv_vstd
+        vz2 = y2 * inv_vstd
+        vz3 = y3 * inv_vstd
+        vq0 = (vz0 >= t0).to(tl.uint32) + (vz0 >= t1).to(tl.uint32) + (vz0 >= t2).to(tl.uint32)
+        vq1 = (vz1 >= t0).to(tl.uint32) + (vz1 >= t1).to(tl.uint32) + (vz1 >= t2).to(tl.uint32)
+        vq2 = (vz2 >= t0).to(tl.uint32) + (vz2 >= t1).to(tl.uint32) + (vz2 >= t2).to(tl.uint32)
+        vq3 = (vz3 >= t0).to(tl.uint32) + (vz3 >= t1).to(tl.uint32) + (vz3 >= t2).to(tl.uint32)
+        vv0 = tl.where(vq0 == 0, c0, tl.where(vq0 == 1, c1, tl.where(vq0 == 2, c2, c3)))
+        vv1 = tl.where(vq1 == 0, c0, tl.where(vq1 == 1, c1, tl.where(vq1 == 2, c2, c3)))
+        vv2 = tl.where(vq2 == 0, c0, tl.where(vq2 == 1, c1, tl.where(vq2 == 2, c2, c3)))
+        vv3 = tl.where(vq3 == 0, c0, tl.where(vq3 == 1, c1, tl.where(vq3 == 2, c2, c3)))
+        num = tl.sum(y0 * vv0 + y1 * vv1 + y2 * vv2 + y3 * vv3, axis=0)
+        den = tl.sum(vv0 * vv0 + vv1 * vv1 + vv2 * vv2 + vv3 * vv3, axis=0) + 1e-12
+        v_sc = (num / den) * INV_ONE_MINUS_DELTA
+        packed_v = (vq0 | (vq1 << 2) | (vq2 << 4) | (vq3 << 6)).to(tl.uint8)
+        tl.store(slot_base + V_OFF + offs_p, packed_v)
+        tl.store((slot_base + VMU_OFF).to(tl.pointer_type(tl.float16)), vmu.to(tl.float16))
+        tl.store((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16)), v_sc.to(tl.float16))
 
 
 def _to_scale_bytes(t: torch.Tensor, fp16_scales: bool) -> torch.Tensor:
@@ -40,10 +159,7 @@ def _quantize_rotated_tensor(
     fp16_scales: bool,
     scale_mode: str,  # "rms" (keys) or "unbiased" (values)
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Lloyd-Max quantize Hadamard-rotated vectors with exact per-token (mu, sc).
-
-    Returns ``(packed_codes[N, Hk, D*b//8], mu_bytes[N, Hk, sb], sc_bytes[N, Hk, sb])``.
-    """
+    """Lloyd-Max quantize Hadamard-rotated vectors with exact per-token (mu, sc)."""
     cb, thr = get_lloyd_max_codebook(bits, x_rot.device)
     mu = x_rot.mean(dim=-1, keepdim=True)
     xc = x_rot - mu
@@ -53,11 +169,9 @@ def _quantize_rotated_tensor(
     q_z = cb[codes]
 
     if scale_mode == "rms":
-        # Energy-matched (RMS) scale: preserves ||k||_2 with 0 extra norm bytes
         q_rms = q_z.pow(2).mean(dim=-1, keepdim=True).add(1e-12).sqrt()
         sc = std / q_rms
     elif scale_mode == "unbiased":
-        # Unbiased value scale: s_unbiased = s_OLS / (1 - delta_b)
         num = (xc * q_z).mean(dim=-1, keepdim=True)
         den = q_z.pow(2).mean(dim=-1, keepdim=True).add(1e-12)
         sc = (num / den) / (1.0 - LM_DELTA[bits])
@@ -79,25 +193,56 @@ def manifold_store(
     preset: ManifoldPreset,
 ) -> None:
     """Rotate K & V by H_D, Lloyd-Max quantize, and scatter-store into paged kv_cache."""
-    valid_mask = slot_mapping >= 0
-    if not bool(valid_mask.all()):
-        idx = valid_mask.nonzero(as_tuple=False).squeeze(-1)
-        if idx.numel() == 0:
-            return
-        key = key[idx]
-        value = value[idx]
-        slot_mapping = slot_mapping[idx]
-
     N, Hk, D = key.shape
+    if N == 0:
+        return
     ss = kv_cache.shape[-1]
     expected_ss = slot_size(D, preset)
     if ss < expected_ss:
         raise ValueError(f"kv_cache slot_size={ss} < expected {expected_ss} for {preset.name}")
 
     H = H_mat.to(device=key.device, dtype=torch.float32)
-    k_rot = torch.matmul(key.float(), H)
-    v_rot = torch.matmul(value.float(), H)
+    k_rot = torch.matmul(key.float(), H).contiguous()
+    v_rot = torch.matmul(value.float(), H).contiguous()
+    flat_cache = kv_cache.view(-1, Hk, ss)
 
+    # Fused graph-safe Triton path for 2-bit FP16-scale (zero host sync!)
+    on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
+    if (
+        HAVE_TRITON
+        and on_gpu
+        and preset.k_bits == 2
+        and preset.v_bits == 2
+        and preset.fp16_scales
+        and (D & (D - 1)) == 0
+    ):
+        cb, thr = get_lloyd_max_codebook(2, key.device)
+        offs = slot_offsets(D, preset)
+        _manifold_store_2b_kernel[(N, Hk)](
+            k_rot,
+            v_rot,
+            flat_cache,
+            slot_mapping.contiguous(),
+            cb,
+            thr,
+            k_rot.stride(0),
+            k_rot.stride(1),
+            v_rot.stride(0),
+            v_rot.stride(1),
+            flat_cache.stride(0),
+            flat_cache.stride(1),
+            K_OFF=offs["k_codes"][0],
+            KMU_OFF=offs["k_mu"][0],
+            KSC_OFF=offs["k_sc"][0],
+            V_OFF=offs["v_codes"][0],
+            VMU_OFF=offs["v_mu"][0],
+            VSC_OFF=offs["v_sc"][0],
+            HEAD_DIM=D,
+            INV_ONE_MINUS_DELTA=(1.0 / (1.0 - LM_DELTA[2])) if preset.v_unbiased else 1.0,
+        )
+        return
+
+    # Graph-safe masked scatter for 3/4/5-bit or CPU (clamps negative padding slots to 0 without sync)
     k_codes, k_mu_b, k_sc_b = _quantize_rotated_tensor(
         k_rot, preset.k_bits, preset.fp16_scales, scale_mode="rms"
     )
@@ -117,8 +262,13 @@ def manifold_store(
     slots[:, :, offs["v_mu"][0] : offs["v_mu"][1]] = v_mu_b
     slots[:, :, offs["v_sc"][0] : offs["v_sc"][1]] = v_sc_b
 
-    flat_cache = kv_cache.view(-1, Hk, ss)
-    flat_cache.index_copy_(0, slot_mapping.long(), slots)
+    sm = slot_mapping.long()
+    safe_sm = sm.clamp(min=0)
+    valid = (sm >= 0).view(N, 1, 1)
+    # Preserve existing slot content for padded (-1) tokens without CPU-GPU sync
+    existing = flat_cache.index_select(0, safe_sm)
+    merged = torch.where(valid, slots, existing)
+    flat_cache.index_copy_(0, safe_sm, merged)
 
 
 def manifold_dequant_slots(
@@ -172,7 +322,6 @@ def manifold_dequant_kv(
             continue
         n_blk = (L + block_size - 1) // block_size
         blks = block_table[b, :n_blk].long()
-        # (n_blk * block_size, Hk, ss) -> slice [:L]
         raw = kv_cache[blks].reshape(n_blk * block_size, kv_cache.shape[2], kv_cache.shape[3])[:L]
         kb, vb = manifold_dequant_slots(raw, head_dim, H_mat, preset, out_dtype=out_dtype)
         ks.append(kb)
@@ -190,20 +339,13 @@ def manifold_mla_store(
     fp16_scales: bool = True,
 ) -> None:
     """Pack MLA latent ``c_kv`` (Hadamard + Lloyd-Max) + exact BF16 ``k_pe`` into paged cache."""
-    valid_mask = slot_mapping >= 0
-    if not bool(valid_mask.all()):
-        idx = valid_mask.nonzero(as_tuple=False).squeeze(-1)
-        if idx.numel() == 0:
-            return
-        c_kv = c_kv[idx]
-        k_pe = k_pe[idx]
-        slot_mapping = slot_mapping[idx]
-
     N, D_lat = c_kv.shape
+    if N == 0:
+        return
     D_pe = k_pe.shape[-1]
     ss = mla_cache.shape[-1]
     H = H_mat.to(device=c_kv.device, dtype=torch.float32)
-    c_rot = torch.matmul(c_kv.float(), H).unsqueeze(1)  # (N, 1, D_lat)
+    c_rot = torch.matmul(c_kv.float(), H).unsqueeze(1)
     c_codes, c_mu_b, c_sc_b = _quantize_rotated_tensor(
         c_rot, bits, fp16_scales, scale_mode="rms"
     )
@@ -217,7 +359,12 @@ def manifold_mla_store(
     slots[:, c_cb + sb : c_cb + 2 * sb] = c_sc_b[:, 0, :]
     slots[:, c_cb + 2 * sb : c_cb + 2 * sb + D_pe * 2] = kpe_b
 
-    mla_cache.view(-1, ss).index_copy_(0, slot_mapping.long(), slots)
+    sm = slot_mapping.long()
+    safe_sm = sm.clamp(min=0)
+    valid = (sm >= 0).view(N, 1)
+    flat_mla = mla_cache.view(-1, ss)
+    merged = torch.where(valid, slots, flat_mla.index_select(0, safe_sm))
+    flat_mla.index_copy_(0, safe_sm, merged)
 
 
 def manifold_mla_dequant(

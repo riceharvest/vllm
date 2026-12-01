@@ -172,6 +172,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             scale=self.scale,
             sliding_window=self.sliding_window,
             sinks=self.sinks,
+            max_seq_len=attn_metadata.max_seq_len,
         )
 
     def _prefill_attention(
@@ -248,20 +249,34 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 kr = kr.repeat_interleave(self.num_kv_groups, dim=0)
                 vr = vr.repeat_interleave(self.num_kv_groups, dim=0)
 
-            logits = torch.bmm(qr, kr.transpose(1, 2)) * self.scale  # (Hq, q_len, kv_len)
-            q_pos = torch.arange(kv_len - q_len, kv_len, device=query.device)[:, None]
-            k_pos = torch.arange(kv_len, device=query.device)[None, :]
-            mask = k_pos <= q_pos
-            if sw is not None and sw > 0:
-                mask = mask & (k_pos >= (q_pos - sw + 1))
-            logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
-
-            if self.sinks is not None:
-                sink_col = self.sinks.to(device=query.device, dtype=torch.float32).view(Hq, 1, 1).expand(Hq, q_len, 1)
-                probs = F.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
+            if self.sinks is None and (sw is None or sw <= 0) and q_len == kv_len:
+                out_r = (
+                    F.scaled_dot_product_attention(
+                        qr.unsqueeze(0),
+                        kr.unsqueeze(0),
+                        vr.unsqueeze(0),
+                        is_causal=True,
+                        scale=self.scale,
+                    )
+                    .squeeze(0)
+                    .transpose(0, 1)
+                    .to(query.dtype)
+                )
             else:
-                probs = F.softmax(logits, dim=-1)
-            out_r = torch.bmm(probs, vr).transpose(0, 1).to(query.dtype)  # (q_len, Hq, D)
+                logits = torch.bmm(qr, kr.transpose(1, 2)) * self.scale  # (Hq, q_len, kv_len)
+                q_pos = torch.arange(kv_len - q_len, kv_len, device=query.device)[:, None]
+                k_pos = torch.arange(kv_len, device=query.device)[None, :]
+                mask = k_pos <= q_pos
+                if sw is not None and sw > 0:
+                    mask = mask & (k_pos >= (q_pos - sw + 1))
+                logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
+
+                if self.sinks is not None:
+                    sink_col = self.sinks.to(device=query.device, dtype=torch.float32).view(Hq, 1, 1).expand(Hq, q_len, 1)
+                    probs = F.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
+                else:
+                    probs = F.softmax(logits, dim=-1)
+                out_r = torch.bmm(probs, vr).transpose(0, 1).to(query.dtype)  # (q_len, Hq, D)
             output[s:e] = out_r
 
         return output

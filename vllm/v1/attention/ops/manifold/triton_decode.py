@@ -361,6 +361,7 @@ def manifold_paged_decode_attention(
     sinks: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     num_splits: int | None = None,
+    max_seq_len: int | None = None,
 ) -> torch.Tensor:
     """Fused split-K FlashDecoding paged decode attention for ManifoldKV."""
     B, Hq, D = query.shape
@@ -397,8 +398,12 @@ def manifold_paged_decode_attention(
         bt = block_table.to(torch.int32).contiguous()
         sl = seq_lens.to(torch.int32).contiguous()
 
-        max_sl = int(sl.max().item()) if sl.numel() > 0 else 0
-        ns = num_splits if num_splits is not None else _choose_num_splits(B, Hq, max_sl)
+        if num_splits is not None:
+            ns = num_splits
+        elif max_seq_len is not None:
+            ns = _choose_num_splits(B, Hq, max_seq_len)
+        else:
+            ns = 8  # Graph-safe default without CPU-GPU .item() sync
         mid_o = torch.zeros((B, Hq, ns, D), device=query.device, dtype=torch.float32)
         mid_lse = torch.full((B, Hq, ns), float("-inf"), device=query.device, dtype=torch.float32)
 
