@@ -155,8 +155,8 @@ if HAVE_TRITON:
             kv2 = tl.where(kc2 == 0, k_c0, tl.where(kc2 == 1, k_c1, tl.where(kc2 == 2, k_c2, k_c3)))
             kv3 = tl.where(kc3 == 0, k_c0, tl.where(kc3 == 1, k_c1, tl.where(kc3 == 2, k_c2, k_c3)))
 
-            k_mu = tl.load(fp8_lut_ptr + tl.load(slot_base + KMU_OFF).to(tl.int32))
-            k_sc = tl.load(fp8_lut_ptr + tl.load(slot_base + KSC_OFF).to(tl.int32))
+            k_mu = tl.load((slot_base + KMU_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
+            k_sc = tl.load((slot_base + KSC_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
 
             dot_z = tl.sum(q0 * kv0 + q1 * kv1 + q2 * kv2 + q3 * kv3, axis=0)
             logit = scale * (dot_z * k_sc + q_sum * k_mu)
@@ -177,8 +177,8 @@ if HAVE_TRITON:
             vv2 = tl.where(vc2 == 0, v_c0, tl.where(vc2 == 1, v_c1, tl.where(vc2 == 2, v_c2, v_c3)))
             vv3 = tl.where(vc3 == 0, v_c0, tl.where(vc3 == 1, v_c1, tl.where(vc3 == 2, v_c2, v_c3)))
 
-            v_mu = tl.load(fp8_lut_ptr + tl.load(slot_base + VMU_OFF).to(tl.int32))
-            v_sc = tl.load(fp8_lut_ptr + tl.load(slot_base + VSC_OFF).to(tl.int32))
+            v_mu = tl.load((slot_base + VMU_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
+            v_sc = tl.load((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
 
             acc0 = acc0 * alpha + p * (vv0 * v_sc + v_mu)
             acc1 = acc1 * alpha + p * (vv1 * v_sc + v_mu)
@@ -374,7 +374,7 @@ def manifold_paged_decode_attention(
         and query.is_cuda
         and preset.k_bits == 2
         and preset.v_bits == 2
-        and not preset.fp16_scales
+        and preset.fp16_scales
         and (D & (D - 1)) == 0
     )
     use_triton_5b = (

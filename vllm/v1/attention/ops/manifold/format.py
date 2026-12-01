@@ -62,9 +62,9 @@ class ManifoldPreset:
 
 
 MANIFOLD_PRESETS: dict[str, ManifoldPreset] = {
-    "manifold_2b2b": ManifoldPreset("manifold_2b2b", k_bits=2, v_bits=2, fp16_scales=False),
-    "manifold_3b2b": ManifoldPreset("manifold_3b2b", k_bits=3, v_bits=2, fp16_scales=False),
-    "manifold_4b4b": ManifoldPreset("manifold_4b4b", k_bits=4, v_bits=4, fp16_scales=False),
+    "manifold_2b2b": ManifoldPreset("manifold_2b2b", k_bits=2, v_bits=2, fp16_scales=True),
+    "manifold_3b2b": ManifoldPreset("manifold_3b2b", k_bits=3, v_bits=2, fp16_scales=True),
+    "manifold_4b4b": ManifoldPreset("manifold_4b4b", k_bits=4, v_bits=4, fp16_scales=True),
     "manifold_5b4b_fp16": ManifoldPreset("manifold_5b4b_fp16", k_bits=5, v_bits=4, fp16_scales=True),
     "manifold_5b5b_fp16": ManifoldPreset("manifold_5b5b_fp16", k_bits=5, v_bits=5, fp16_scales=True),
 }
