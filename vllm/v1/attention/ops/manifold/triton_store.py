@@ -41,10 +41,8 @@ if HAVE_TRITON:
         stride_cs,
         stride_ch,
         K_OFF: tl.constexpr,
-        KMU_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
-        VMU_OFF: tl.constexpr,
         VSC_OFF: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         INV_ONE_MINUS_DELTA: tl.constexpr,
@@ -69,23 +67,18 @@ if HAVE_TRITON:
 
         slot_base = kv_cache_ptr + slot * stride_cs + pid_h * stride_ch
 
-        # --- Keys (RMS-matched scale, 0 extra norm bytes) ---
+        # --- Keys (RMS-matched scale) ---
         kb = k_rot_ptr + pid_n * stride_kn + pid_h * stride_kh
         x0 = tl.load(kb + offs_p * 4 + 0)
         x1 = tl.load(kb + offs_p * 4 + 1)
         x2 = tl.load(kb + offs_p * 4 + 2)
         x3 = tl.load(kb + offs_p * 4 + 3)
-        mu = tl.sum(x0 + x1 + x2 + x3, axis=0) / HEAD_DIM
-        x0 -= mu
-        x1 -= mu
-        x2 -= mu
-        x3 -= mu
-        std = tl.sqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3, axis=0) / HEAD_DIM + 1e-12)
-        inv_std = 1.0 / std
-        z0 = x0 * inv_std
-        z1 = x1 * inv_std
-        z2 = x2 * inv_std
-        z3 = x3 * inv_std
+        rms = tl.sqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3, axis=0) / HEAD_DIM + 1e-12)
+        inv_rms = 1.0 / rms
+        z0 = x0 * inv_rms
+        z1 = x1 * inv_rms
+        z2 = x2 * inv_rms
+        z3 = x3 * inv_rms
         q0 = (z0 >= t0).to(tl.uint32) + (z0 >= t1).to(tl.uint32) + (z0 >= t2).to(tl.uint32)
         q1 = (z1 >= t0).to(tl.uint32) + (z1 >= t1).to(tl.uint32) + (z1 >= t2).to(tl.uint32)
         q2 = (z2 >= t0).to(tl.uint32) + (z2 >= t1).to(tl.uint32) + (z2 >= t2).to(tl.uint32)
@@ -95,11 +88,9 @@ if HAVE_TRITON:
         qv2 = tl.where(q2 == 0, c0, tl.where(q2 == 1, c1, tl.where(q2 == 2, c2, c3)))
         qv3 = tl.where(q3 == 0, c0, tl.where(q3 == 1, c1, tl.where(q3 == 2, c2, c3)))
         q_rms = tl.sqrt(tl.sum(qv0 * qv0 + qv1 * qv1 + qv2 * qv2 + qv3 * qv3, axis=0) / HEAD_DIM + 1e-12)
-        k_sc = tl.minimum(tl.maximum(std / q_rms, -65504.0), 65504.0)
-        k_mu = tl.minimum(tl.maximum(mu, -65504.0), 65504.0)
+        k_sc = tl.minimum(tl.maximum(rms / q_rms, -65504.0), 65504.0)
         packed_k = (q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)).to(tl.uint8)
         tl.store(slot_base + K_OFF + offs_p, packed_k)
-        tl.store((slot_base + KMU_OFF).to(tl.pointer_type(tl.float16)), k_mu.to(tl.float16))
         tl.store((slot_base + KSC_OFF).to(tl.pointer_type(tl.float16)), k_sc.to(tl.float16))
 
         # --- Values (unbiased scale s_OLS / (1 - delta_2)) ---
@@ -108,17 +99,12 @@ if HAVE_TRITON:
         y1 = tl.load(vb + offs_p * 4 + 1)
         y2 = tl.load(vb + offs_p * 4 + 2)
         y3 = tl.load(vb + offs_p * 4 + 3)
-        vmu = tl.sum(y0 + y1 + y2 + y3, axis=0) / HEAD_DIM
-        y0 -= vmu
-        y1 -= vmu
-        y2 -= vmu
-        y3 -= vmu
-        vstd = tl.sqrt(tl.sum(y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3, axis=0) / HEAD_DIM + 1e-12)
-        inv_vstd = 1.0 / vstd
-        vz0 = y0 * inv_vstd
-        vz1 = y1 * inv_vstd
-        vz2 = y2 * inv_vstd
-        vz3 = y3 * inv_vstd
+        vrms = tl.sqrt(tl.sum(y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3, axis=0) / HEAD_DIM + 1e-12)
+        inv_vrms = 1.0 / vrms
+        vz0 = y0 * inv_vrms
+        vz1 = y1 * inv_vrms
+        vz2 = y2 * inv_vrms
+        vz3 = y3 * inv_vrms
         vq0 = (vz0 >= t0).to(tl.uint32) + (vz0 >= t1).to(tl.uint32) + (vz0 >= t2).to(tl.uint32)
         vq1 = (vz1 >= t0).to(tl.uint32) + (vz1 >= t1).to(tl.uint32) + (vz1 >= t2).to(tl.uint32)
         vq2 = (vz2 >= t0).to(tl.uint32) + (vz2 >= t1).to(tl.uint32) + (vz2 >= t2).to(tl.uint32)
@@ -130,10 +116,8 @@ if HAVE_TRITON:
         num = tl.sum(y0 * vv0 + y1 * vv1 + y2 * vv2 + y3 * vv3, axis=0)
         den = tl.sum(vv0 * vv0 + vv1 * vv1 + vv2 * vv2 + vv3 * vv3, axis=0) + 1e-12
         v_sc = tl.minimum(tl.maximum((num / den) * INV_ONE_MINUS_DELTA, -65504.0), 65504.0)
-        v_mu = tl.minimum(tl.maximum(vmu, -65504.0), 65504.0)
         packed_v = (vq0 | (vq1 << 2) | (vq2 << 4) | (vq3 << 6)).to(tl.uint8)
         tl.store(slot_base + V_OFF + offs_p, packed_v)
-        tl.store((slot_base + VMU_OFF).to(tl.pointer_type(tl.float16)), v_mu.to(tl.float16))
         tl.store((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16)), v_sc.to(tl.float16))
 
     @triton.jit
@@ -167,10 +151,8 @@ if HAVE_TRITON:
         stride_cs,
         stride_ch,
         K_OFF: tl.constexpr,
-        KMU_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
-        VMU_OFF: tl.constexpr,
         VSC_OFF: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         INV_ONE_MINUS_DELTA: tl.constexpr,
@@ -196,22 +178,19 @@ if HAVE_TRITON:
         x5 = tl.load(kb + g * 8 + 5)
         x6 = tl.load(kb + g * 8 + 6)
         x7 = tl.load(kb + g * 8 + 7)
-        mu = tl.sum(x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7, axis=0) / HEAD_DIM
-        x0 -= mu; x1 -= mu; x2 -= mu; x3 -= mu
-        x4 -= mu; x5 -= mu; x6 -= mu; x7 -= mu
-        std = tl.sqrt(
+        rms = tl.sqrt(
             tl.sum(x0*x0 + x1*x1 + x2*x2 + x3*x3 + x4*x4 + x5*x5 + x6*x6 + x7*x7, axis=0) / HEAD_DIM
             + 1e-12
         )
-        inv_std = 1.0 / std
-        q0 = _bsearch_5b(x0 * inv_std, thr_ptr)
-        q1 = _bsearch_5b(x1 * inv_std, thr_ptr)
-        q2 = _bsearch_5b(x2 * inv_std, thr_ptr)
-        q3 = _bsearch_5b(x3 * inv_std, thr_ptr)
-        q4 = _bsearch_5b(x4 * inv_std, thr_ptr)
-        q5 = _bsearch_5b(x5 * inv_std, thr_ptr)
-        q6 = _bsearch_5b(x6 * inv_std, thr_ptr)
-        q7 = _bsearch_5b(x7 * inv_std, thr_ptr)
+        inv_rms = 1.0 / rms
+        q0 = _bsearch_5b(x0 * inv_rms, thr_ptr)
+        q1 = _bsearch_5b(x1 * inv_rms, thr_ptr)
+        q2 = _bsearch_5b(x2 * inv_rms, thr_ptr)
+        q3 = _bsearch_5b(x3 * inv_rms, thr_ptr)
+        q4 = _bsearch_5b(x4 * inv_rms, thr_ptr)
+        q5 = _bsearch_5b(x5 * inv_rms, thr_ptr)
+        q6 = _bsearch_5b(x6 * inv_rms, thr_ptr)
+        q7 = _bsearch_5b(x7 * inv_rms, thr_ptr)
         qv0 = tl.load(cb_ptr + q0); qv1 = tl.load(cb_ptr + q1)
         qv2 = tl.load(cb_ptr + q2); qv3 = tl.load(cb_ptr + q3)
         qv4 = tl.load(cb_ptr + q4); qv5 = tl.load(cb_ptr + q5)
@@ -220,8 +199,7 @@ if HAVE_TRITON:
             tl.sum(qv0*qv0 + qv1*qv1 + qv2*qv2 + qv3*qv3 + qv4*qv4 + qv5*qv5 + qv6*qv6 + qv7*qv7, axis=0) / HEAD_DIM
             + 1e-12
         )
-        k_sc = tl.minimum(tl.maximum(std / q_rms, -65504.0), 65504.0)
-        k_mu = tl.minimum(tl.maximum(mu, -65504.0), 65504.0)
+        k_sc = tl.minimum(tl.maximum(rms / q_rms, -65504.0), 65504.0)
         kw = (
             q0.to(tl.int64)
             | (q1.to(tl.int64) << 5)
@@ -237,7 +215,6 @@ if HAVE_TRITON:
         tl.store(slot_base + K_OFF + g * 5 + 2, ((kw >> 16) & 0xFF).to(tl.uint8))
         tl.store(slot_base + K_OFF + g * 5 + 3, ((kw >> 24) & 0xFF).to(tl.uint8))
         tl.store(slot_base + K_OFF + g * 5 + 4, ((kw >> 32) & 0xFF).to(tl.uint8))
-        tl.store((slot_base + KMU_OFF).to(tl.pointer_type(tl.float16)), k_mu.to(tl.float16))
         tl.store((slot_base + KSC_OFF).to(tl.pointer_type(tl.float16)), k_sc.to(tl.float16))
 
         # --- Values (unbiased scale s_OLS / (1 - delta_5)) ---
@@ -250,22 +227,19 @@ if HAVE_TRITON:
         y5 = tl.load(vb + g * 8 + 5)
         y6 = tl.load(vb + g * 8 + 6)
         y7 = tl.load(vb + g * 8 + 7)
-        vmu = tl.sum(y0 + y1 + y2 + y3 + y4 + y5 + y6 + y7, axis=0) / HEAD_DIM
-        y0 -= vmu; y1 -= vmu; y2 -= vmu; y3 -= vmu
-        y4 -= vmu; y5 -= vmu; y6 -= vmu; y7 -= vmu
-        vstd = tl.sqrt(
+        vrms = tl.sqrt(
             tl.sum(y0*y0 + y1*y1 + y2*y2 + y3*y3 + y4*y4 + y5*y5 + y6*y6 + y7*y7, axis=0) / HEAD_DIM
             + 1e-12
         )
-        inv_vstd = 1.0 / vstd
-        vq0 = _bsearch_5b(y0 * inv_vstd, thr_ptr)
-        vq1 = _bsearch_5b(y1 * inv_vstd, thr_ptr)
-        vq2 = _bsearch_5b(y2 * inv_vstd, thr_ptr)
-        vq3 = _bsearch_5b(y3 * inv_vstd, thr_ptr)
-        vq4 = _bsearch_5b(y4 * inv_vstd, thr_ptr)
-        vq5 = _bsearch_5b(y5 * inv_vstd, thr_ptr)
-        vq6 = _bsearch_5b(y6 * inv_vstd, thr_ptr)
-        vq7 = _bsearch_5b(y7 * inv_vstd, thr_ptr)
+        inv_vrms = 1.0 / vrms
+        vq0 = _bsearch_5b(y0 * inv_vrms, thr_ptr)
+        vq1 = _bsearch_5b(y1 * inv_vrms, thr_ptr)
+        vq2 = _bsearch_5b(y2 * inv_vrms, thr_ptr)
+        vq3 = _bsearch_5b(y3 * inv_vrms, thr_ptr)
+        vq4 = _bsearch_5b(y4 * inv_vrms, thr_ptr)
+        vq5 = _bsearch_5b(y5 * inv_vrms, thr_ptr)
+        vq6 = _bsearch_5b(y6 * inv_vrms, thr_ptr)
+        vq7 = _bsearch_5b(y7 * inv_vrms, thr_ptr)
         vv0 = tl.load(cb_ptr + vq0); vv1 = tl.load(cb_ptr + vq1)
         vv2 = tl.load(cb_ptr + vq2); vv3 = tl.load(cb_ptr + vq3)
         vv4 = tl.load(cb_ptr + vq4); vv5 = tl.load(cb_ptr + vq5)
@@ -273,7 +247,6 @@ if HAVE_TRITON:
         num = tl.sum(y0*vv0 + y1*vv1 + y2*vv2 + y3*vv3 + y4*vv4 + y5*vv5 + y6*vv6 + y7*vv7, axis=0)
         den = tl.sum(vv0*vv0 + vv1*vv1 + vv2*vv2 + vv3*vv3 + vv4*vv4 + vv5*vv5 + vv6*vv6 + vv7*vv7, axis=0) + 1e-12
         v_sc = tl.minimum(tl.maximum((num / den) * INV_ONE_MINUS_DELTA, -65504.0), 65504.0)
-        v_mu = tl.minimum(tl.maximum(vmu, -65504.0), 65504.0)
         vw = (
             vq0.to(tl.int64)
             | (vq1.to(tl.int64) << 5)
@@ -289,7 +262,6 @@ if HAVE_TRITON:
         tl.store(slot_base + V_OFF + g * 5 + 2, ((vw >> 16) & 0xFF).to(tl.uint8))
         tl.store(slot_base + V_OFF + g * 5 + 3, ((vw >> 24) & 0xFF).to(tl.uint8))
         tl.store(slot_base + V_OFF + g * 5 + 4, ((vw >> 32) & 0xFF).to(tl.uint8))
-        tl.store((slot_base + VMU_OFF).to(tl.pointer_type(tl.float16)), v_mu.to(tl.float16))
         tl.store((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16)), v_sc.to(tl.float16))
 
 
@@ -306,24 +278,22 @@ def _quantize_rotated_tensor(
     x_rot: torch.Tensor,  # (N, Hk, D) float32
     bits: int,
     scale_mode: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     cb, thr = get_lloyd_max_codebook(bits, x_rot.device)
-    mu = x_rot.mean(dim=-1, keepdim=True)
-    xc = x_rot - mu
-    std = xc.pow(2).mean(dim=-1, keepdim=True).add(1e-12).sqrt()
-    z = xc / std
+    rms = x_rot.pow(2).mean(dim=-1, keepdim=True).add(1e-12).sqrt()
+    z = x_rot / rms
     codes = torch.bucketize(z.contiguous(), thr)
     q_z = cb[codes]
     if scale_mode == "rms":
         q_rms = q_z.pow(2).mean(dim=-1, keepdim=True).add(1e-12).sqrt()
-        sc = std / q_rms
+        sc = rms / q_rms
     elif scale_mode == "unbiased":
-        num = (xc * q_z).mean(dim=-1, keepdim=True)
+        num = (x_rot * q_z).mean(dim=-1, keepdim=True)
         den = q_z.pow(2).mean(dim=-1, keepdim=True).add(1e-12)
         sc = (num / den) / (1.0 - LM_DELTA[bits])
     else:
-        sc = std
-    return pack_bits(codes, bits), _to_fp16_bytes(mu.squeeze(-1)), _to_fp16_bytes(sc.squeeze(-1))
+        sc = rms
+    return pack_bits(codes, bits), _to_fp16_bytes(sc.squeeze(-1))
 
 
 def manifold_store(
@@ -368,10 +338,8 @@ def manifold_store(
             flat_cache.stride(0),
             flat_cache.stride(1),
             K_OFF=offs["k_codes"][0],
-            KMU_OFF=offs["k_mu"][0],
             KSC_OFF=offs["k_sc"][0],
             V_OFF=offs["v_codes"][0],
-            VMU_OFF=offs["v_mu"][0],
             VSC_OFF=offs["v_sc"][0],
             HEAD_DIM=D,
             INV_ONE_MINUS_DELTA=(1.0 / (1.0 - LM_DELTA[preset.v_bits])) if preset.v_unbiased else 1.0,
@@ -379,17 +347,15 @@ def manifold_store(
         return
 
     # CPU reference fallback
-    k_codes, k_mu_b, k_sc_b = _quantize_rotated_tensor(k_rot, preset.k_bits, scale_mode="rms")
-    v_codes, v_mu_b, v_sc_b = _quantize_rotated_tensor(
+    k_codes, k_sc_b = _quantize_rotated_tensor(k_rot, preset.k_bits, scale_mode="rms")
+    v_codes, v_sc_b = _quantize_rotated_tensor(
         v_rot, preset.v_bits, scale_mode=("unbiased" if preset.v_unbiased else "rms")
     )
     slots = torch.zeros((N, Hk, ss), device=key.device, dtype=torch.uint8)
     offs = slot_offsets(D, preset)
     slots[:, :, offs["k_codes"][0] : offs["k_codes"][1]] = k_codes
-    slots[:, :, offs["k_mu"][0] : offs["k_mu"][1]] = k_mu_b
     slots[:, :, offs["k_sc"][0] : offs["k_sc"][1]] = k_sc_b
     slots[:, :, offs["v_codes"][0] : offs["v_codes"][1]] = v_codes
-    slots[:, :, offs["v_mu"][0] : offs["v_mu"][1]] = v_mu_b
     slots[:, :, offs["v_sc"][0] : offs["v_sc"][1]] = v_sc_b
 
     valid_idx = (slot_mapping >= 0).nonzero(as_tuple=False).squeeze(-1)
@@ -410,15 +376,13 @@ def manifold_dequant_slots(
     cb_v, _ = get_lloyd_max_codebook(preset.v_bits, slots.device)
 
     k_c = unpack_bits(slots[..., offs["k_codes"][0] : offs["k_codes"][1]], preset.k_bits, head_dim)
-    k_mu = _from_fp16_bytes(slots[..., offs["k_mu"][0] : offs["k_mu"][1]])
     k_sc = _from_fp16_bytes(slots[..., offs["k_sc"][0] : offs["k_sc"][1]])
 
     v_c = unpack_bits(slots[..., offs["v_codes"][0] : offs["v_codes"][1]], preset.v_bits, head_dim)
-    v_mu = _from_fp16_bytes(slots[..., offs["v_mu"][0] : offs["v_mu"][1]])
     v_sc = _from_fp16_bytes(slots[..., offs["v_sc"][0] : offs["v_sc"][1]])
 
-    k_rot = cb_k[k_c] * k_sc.unsqueeze(-1) + k_mu.unsqueeze(-1)
-    v_rot = cb_v[v_c] * v_sc.unsqueeze(-1) + v_mu.unsqueeze(-1)
+    k_rot = cb_k[k_c] * k_sc.unsqueeze(-1)
+    v_rot = cb_v[v_c] * v_sc.unsqueeze(-1)
 
     R_T = R_mat.to(device=slots.device, dtype=torch.float32).T.contiguous()
     k = torch.matmul(k_rot, R_T).to(out_dtype)
@@ -453,62 +417,3 @@ def manifold_dequant_kv(
         ks.append(kb)
         vs.append(vb)
     return ks, vs
-
-
-def manifold_mla_store(
-    c_kv: torch.Tensor,
-    k_pe: torch.Tensor,
-    mla_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    R_mat: torch.Tensor,
-    bits: int = 5,
-    fp16_scales: bool = True,
-) -> None:
-    """Pack MLA latent ``c_kv`` (RHT + Lloyd-Max) + exact BF16 ``k_pe`` into paged cache."""
-    N, D_lat = c_kv.shape
-    if N == 0:
-        return
-    D_pe = k_pe.shape[-1]
-    ss = mla_cache.shape[-1]
-    R = R_mat.to(device=c_kv.device, dtype=torch.float32)
-    c_rot = torch.matmul(c_kv.float(), R).unsqueeze(1)
-    c_codes, c_mu_b, c_sc_b = _quantize_rotated_tensor(c_rot, bits, scale_mode="rms")
-    c_cb = (D_lat * bits) // 8
-    kpe_b = k_pe.to(torch.bfloat16).contiguous().view(torch.uint8).reshape(N, D_pe * 2)
-
-    slots = torch.zeros((N, ss), device=c_kv.device, dtype=torch.uint8)
-    slots[:, :c_cb] = c_codes[:, 0, :]
-    slots[:, c_cb : c_cb + 2] = c_mu_b[:, 0, :]
-    slots[:, c_cb + 2 : c_cb + 4] = c_sc_b[:, 0, :]
-    slots[:, c_cb + 4 : c_cb + 4 + D_pe * 2] = kpe_b
-
-    valid_idx = (slot_mapping >= 0).nonzero(as_tuple=False).squeeze(-1)
-    if valid_idx.numel() > 0:
-        mla_cache.view(-1, ss).index_copy_(0, slot_mapping[valid_idx].long(), slots[valid_idx])
-
-
-def manifold_mla_dequant(
-    slots: torch.Tensor,
-    R_mat: torch.Tensor,
-    kv_lora_rank: int = 512,
-    k_pe_dim: int = 64,
-    bits: int = 5,
-    fp16_scales: bool = True,
-    out_dtype: torch.dtype = torch.bfloat16,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dequantize packed MLA slots back to ``(c_kv[..., kv_lora_rank], k_pe[..., k_pe_dim])``."""
-    c_cb = (kv_lora_rank * bits) // 8
-    cb, _ = get_lloyd_max_codebook(bits, slots.device)
-    codes = unpack_bits(slots[..., :c_cb], bits, kv_lora_rank)
-    mu = _from_fp16_bytes(slots[..., c_cb : c_cb + 2])
-    sc = _from_fp16_bytes(slots[..., c_cb + 2 : c_cb + 4])
-    c_rot = cb[codes] * sc.unsqueeze(-1) + mu.unsqueeze(-1)
-    R_T = R_mat.to(device=slots.device, dtype=torch.float32).T.contiguous()
-    c_kv = torch.matmul(c_rot, R_T).to(out_dtype)
-    k_pe = (
-        slots[..., c_cb + 4 : c_cb + 4 + k_pe_dim * 2]
-        .contiguous()
-        .view(torch.bfloat16)
-        .to(out_dtype)
-    )
-    return c_kv, k_pe

@@ -66,10 +66,8 @@ if HAVE_TRITON:
         stride_lb,
         stride_lh,
         K_OFF: tl.constexpr,
-        KMU_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
-        VMU_OFF: tl.constexpr,
         VSC_OFF: tl.constexpr,
         NUM_KV_GROUPS: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
@@ -104,7 +102,6 @@ if HAVE_TRITON:
         q1 = tl.load(q_base + offs_p * 4 + 1)
         q2 = tl.load(q_base + offs_p * 4 + 2)
         q3 = tl.load(q_base + offs_p * 4 + 3)
-        q_sum = tl.sum(q0 + q1 + q2 + q3, axis=0)
 
         k_c0 = tl.load(cb_k_ptr + 0)
         k_c1 = tl.load(cb_k_ptr + 1)
@@ -138,11 +135,9 @@ if HAVE_TRITON:
             kv2 = tl.where(kc2 == 0, k_c0, tl.where(kc2 == 1, k_c1, tl.where(kc2 == 2, k_c2, k_c3)))
             kv3 = tl.where(kc3 == 0, k_c0, tl.where(kc3 == 1, k_c1, tl.where(kc3 == 2, k_c2, k_c3)))
 
-            k_mu = tl.load((slot_base + KMU_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
             k_sc = tl.load((slot_base + KSC_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
-
             dot_z = tl.sum(q0 * kv0 + q1 * kv1 + q2 * kv2 + q3 * kv3, axis=0)
-            logit = scale * (dot_z * k_sc + q_sum * k_mu)
+            logit = scale * (dot_z * k_sc)
 
             m_new = tl.maximum(m_i, logit)
             alpha = tl.exp(m_i - m_new)
@@ -160,13 +155,12 @@ if HAVE_TRITON:
             vv2 = tl.where(vc2 == 0, v_c0, tl.where(vc2 == 1, v_c1, tl.where(vc2 == 2, v_c2, v_c3)))
             vv3 = tl.where(vc3 == 0, v_c0, tl.where(vc3 == 1, v_c1, tl.where(vc3 == 2, v_c2, v_c3)))
 
-            v_mu = tl.load((slot_base + VMU_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
             v_sc = tl.load((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
-
-            acc0 = acc0 * alpha + p * (vv0 * v_sc + v_mu)
-            acc1 = acc1 * alpha + p * (vv1 * v_sc + v_mu)
-            acc2 = acc2 * alpha + p * (vv2 * v_sc + v_mu)
-            acc3 = acc3 * alpha + p * (vv3 * v_sc + v_mu)
+            pv = p * v_sc
+            acc0 = acc0 * alpha + pv * vv0
+            acc1 = acc1 * alpha + pv * vv1
+            acc2 = acc2 * alpha + pv * vv2
+            acc3 = acc3 * alpha + pv * vv3
 
         inv_l = 1.0 / tl.maximum(l_i, 1e-12)
         mo_base = mid_o_ptr + pid_b * stride_mob + pid_h * stride_moh + pid_s * stride_mos
@@ -199,10 +193,8 @@ if HAVE_TRITON:
         stride_lb,
         stride_lh,
         K_OFF: tl.constexpr,
-        KMU_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
-        VMU_OFF: tl.constexpr,
         VSC_OFF: tl.constexpr,
         NUM_KV_GROUPS: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
@@ -242,7 +234,6 @@ if HAVE_TRITON:
         q5 = tl.load(q_base + g * 8 + 5)
         q6 = tl.load(q_base + g * 8 + 6)
         q7 = tl.load(q_base + g * 8 + 7)
-        q_sum = tl.sum(q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7, axis=0)
 
         m_i = -float("inf")
         l_i = 0.0
@@ -276,15 +267,13 @@ if HAVE_TRITON:
             kv6 = tl.load(cb_k_ptr + ((kw >> 30) & 31))
             kv7 = tl.load(cb_k_ptr + ((kw >> 35) & 31))
 
-            k_mu = tl.load((slot_base + KMU_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
             k_sc = tl.load((slot_base + KSC_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
-
             dot_z = tl.sum(
                 q0 * kv0 + q1 * kv1 + q2 * kv2 + q3 * kv3
                 + q4 * kv4 + q5 * kv5 + q6 * kv6 + q7 * kv7,
                 axis=0,
             )
-            logit = scale * (dot_z * k_sc + q_sum * k_mu)
+            logit = scale * (dot_z * k_sc)
 
             m_new = tl.maximum(m_i, logit)
             alpha = tl.exp(m_i - m_new)
@@ -307,17 +296,16 @@ if HAVE_TRITON:
             vv6 = tl.load(cb_v_ptr + ((vw >> 30) & 31))
             vv7 = tl.load(cb_v_ptr + ((vw >> 35) & 31))
 
-            v_mu = tl.load((slot_base + VMU_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
             v_sc = tl.load((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16))).to(tl.float32)
-
-            acc0 = acc0 * alpha + p * (vv0 * v_sc + v_mu)
-            acc1 = acc1 * alpha + p * (vv1 * v_sc + v_mu)
-            acc2 = acc2 * alpha + p * (vv2 * v_sc + v_mu)
-            acc3 = acc3 * alpha + p * (vv3 * v_sc + v_mu)
-            acc4 = acc4 * alpha + p * (vv4 * v_sc + v_mu)
-            acc5 = acc5 * alpha + p * (vv5 * v_sc + v_mu)
-            acc6 = acc6 * alpha + p * (vv6 * v_sc + v_mu)
-            acc7 = acc7 * alpha + p * (vv7 * v_sc + v_mu)
+            pv = p * v_sc
+            acc0 = acc0 * alpha + pv * vv0
+            acc1 = acc1 * alpha + pv * vv1
+            acc2 = acc2 * alpha + pv * vv2
+            acc3 = acc3 * alpha + pv * vv3
+            acc4 = acc4 * alpha + pv * vv4
+            acc5 = acc5 * alpha + pv * vv5
+            acc6 = acc6 * alpha + pv * vv6
+            acc7 = acc7 * alpha + pv * vv7
 
         inv_l = 1.0 / tl.maximum(l_i, 1e-12)
         mo_base = mid_o_ptr + pid_b * stride_mob + pid_h * stride_moh + pid_s * stride_mos
@@ -401,10 +389,8 @@ def manifold_paged_decode_attention(
             mid_lse.stride(0),
             mid_lse.stride(1),
             K_OFF=offs["k_codes"][0],
-            KMU_OFF=offs["k_mu"][0],
             KSC_OFF=offs["k_sc"][0],
             V_OFF=offs["v_codes"][0],
-            VMU_OFF=offs["v_mu"][0],
             VSC_OFF=offs["v_sc"][0],
             NUM_KV_GROUPS=num_kv_groups,
             BLOCK_SIZE=block_size,

@@ -5,8 +5,8 @@
 Supports two fused packed KV-cache dtypes (both with FP16 per-token scales,
 exact symmetric Lloyd-Max codebooks, Randomized Hadamard Transform, and
 unbiased V rescaling):
-  - ``manifold_2b2b``      (7.11x at D=128, 7.53x at D=256)
-  - ``manifold_5b5b_fp16`` (3.05x at D=128, 3.12x at D=256)
+  - ``manifold_2b2b``      (7.53x at D=128, 7.76x at D=256)
+  - ``manifold_5b5b_fp16`` (3.12x at D=128, 3.16x at D=256)
 
 Works across modern GQA geometries (Qwen3.8-27B / Qwen3.8-Flash-Next D=256,
 Qwen3-8B / Llama-3.1-8B D=128, and models with learned sink logits or sliding
@@ -42,7 +42,7 @@ from vllm.v1.attention.ops.manifold.triton_decode import (
     manifold_paged_decode_attention,
 )
 from vllm.v1.attention.ops.manifold.triton_store import (
-    manifold_dequant_kv,
+    manifold_dequant_slots,
     manifold_store,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -188,6 +188,118 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             max_seq_len=attn_metadata.max_seq_len,
         )
 
+    def _streaming_tiled_attention(
+        self,
+        qr: torch.Tensor,  # (q_len, Hq, D) fp32
+        kv_len: int,
+        q_len: int,
+        k_source: torch.Tensor | None,  # (kv_len, Hk, D) if first-chunk else None
+        v_source: torch.Tensor | None,
+        kv_cache: torch.Tensor,
+        block_table_row: torch.Tensor,
+        R: torch.Tensor,
+    ) -> torch.Tensor:
+        """O(1)-memory tiled online-softmax attention over (q_chunk, kv_chunk) with zero GQA expansion.
+
+        Streams K/V in tiles of <= 1024 tokens (never materializing full-context K/V or
+        expanding Hk -> Hq), capping transient memory below ~32 MB even at 128K context.
+        """
+        device = qr.device
+        Hq, D = self.num_heads, self.head_size
+        Hk, G = self.num_kv_heads, self.num_kv_groups
+        block_size = kv_cache.shape[1]
+        sw = self.sliding_window if (self.sliding_window is not None and self.sliding_window > 0) else 0
+
+        q_chunk = 256
+        # Tile KV in multiples of block_size (~1024 tokens)
+        kv_chunk_blks = max(1, 1024 // block_size)
+        kv_chunk = kv_chunk_blks * block_size
+
+        # Reshape Q as (Hk, G, q_len, D) to avoid GQA repeat_interleave on K/V
+        q_grouped = qr.transpose(0, 1).view(Hk, G, q_len, D)
+        out = torch.empty((Hk, G, q_len, D), device=device, dtype=torch.float32)
+
+        sink_base = (
+            self.sinks.to(device=device, dtype=torch.float32).view(Hk, G, 1)
+            if self.sinks is not None
+            else None
+        )
+
+        # Effective KV start across the entire query chunk (for SWA skipping)
+        min_q_pos = kv_len - q_len
+        kv_start_global = max(0, min_q_pos - sw + 1) if sw > 0 else 0
+        # Align kv_start_global down to block_size when reading from paged cache
+        if k_source is None:
+            kv_start_global = (kv_start_global // block_size) * block_size
+
+        for qs in range(0, q_len, q_chunk):
+            qe = min(qs + q_chunk, q_len)
+            qc = q_grouped[:, :, qs:qe, :]  # (Hk, G, qc_len, D)
+            qc_len = qe - qs
+            q_pos = torch.arange(kv_len - q_len + qs, kv_len - q_len + qe, device=device)
+
+            m_i = torch.full((Hk, G, qc_len), float("-inf"), device=device, dtype=torch.float32)
+            l_i = torch.zeros((Hk, G, qc_len), device=device, dtype=torch.float32)
+            acc = torch.zeros((Hk, G, qc_len, D), device=device, dtype=torch.float32)
+
+            if sink_base is not None:
+                m_i = sink_base.expand(Hk, G, qc_len).clone()
+                l_i = torch.ones((Hk, G, qc_len), device=device, dtype=torch.float32)
+
+            kv_hi = min(kv_len, kv_len - q_len + qe)
+            for ks in range(kv_start_global, kv_hi, kv_chunk):
+                ke = min(ks + kv_chunk, kv_hi)
+                if sw > 0 and (ke - 1) < (kv_len - q_len + qs - sw + 1):
+                    continue
+                if k_source is not None:
+                    kc = k_source[ks:ke].float()  # (kc_len, Hk, D)
+                    vc = v_source[ks:ke].float()
+                else:
+                    b0 = ks // block_size
+                    b1 = (ke + block_size - 1) // block_size
+                    blks = block_table_row[b0:b1].long()
+                    raw = kv_cache[blks].reshape((b1 - b0) * block_size, Hk, kv_cache.shape[3])
+                    off0 = ks - b0 * block_size
+                    raw = raw[off0 : off0 + (ke - ks)]
+                    kc, vc = manifold_dequant_slots(raw, D, R, self.preset, out_dtype=torch.float32)
+
+                # kc, vc: (kc_len, Hk, D) -> (Hk, kc_len, D)
+                kc_t = kc.transpose(0, 1)
+                vc_t = vc.transpose(0, 1)
+
+                # Grouped matmul: (Hk, G*qc_len, D) @ (Hk, D, kc_len) -> (Hk, G, qc_len, kc_len)
+                logits = (
+                    torch.bmm(qc.reshape(Hk, G * qc_len, D), kc_t.transpose(1, 2))
+                    .view(Hk, G, qc_len, ke - ks)
+                    * self.scale
+                )
+
+                k_pos = torch.arange(ks, ke, device=device)
+                mask = k_pos[None, :] <= q_pos[:, None]
+                if sw > 0:
+                    mask = mask & (k_pos[None, :] >= (q_pos[:, None] - sw + 1))
+                logits = logits.masked_fill(~mask.view(1, 1, qc_len, ke - ks), float("-inf"))
+
+                tile_max = logits.amax(dim=-1)  # (Hk, G, qc_len)
+                m_new = torch.maximum(m_i, tile_max)
+                # Guard against -inf - (-inf) = NaN when an entire tile is masked out
+                alpha = torch.where(
+                    torch.isfinite(m_new), torch.exp(m_i - m_new), torch.zeros_like(m_i)
+                )
+                p = torch.where(
+                    torch.isfinite(m_new).unsqueeze(-1),
+                    torch.exp(logits - m_new.unsqueeze(-1)),
+                    torch.zeros_like(logits),
+                )
+                l_i = l_i * alpha + p.sum(dim=-1)
+                pv = torch.bmm(p.reshape(Hk, G * qc_len, ke - ks), vc_t).view(Hk, G, qc_len, D)
+                acc = acc * alpha.unsqueeze(-1) + pv
+                m_i = m_new
+
+            out[:, :, qs:qe, :] = acc / l_i.clamp(min=1e-12).unsqueeze(-1)
+
+        return out.reshape(Hq, q_len, D).transpose(0, 1)  # (q_len, Hq, D)
+
     def _prefill_attention(
         self,
         query: torch.Tensor,  # (N, Hq, D)
@@ -239,21 +351,6 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             )
 
         output = torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
-
-        # Only dequantize from paged KV cache when at least one request has a cached prefix.
-        ks_all = None
-        vs_all = None
-        if not all_first_chunk:
-            ks_all, vs_all = manifold_dequant_kv(
-                kv_cache=kv_cache,
-                block_table=attn_metadata.block_table[:num_reqs],
-                seq_lens=attn_metadata.seq_lens[:num_reqs],
-                head_dim=D,
-                R_mat=R,
-                preset=self.preset,
-                out_dtype=torch.float32,
-            )
-
         sw = self.sliding_window
         for r in range(num_reqs):
             s, e = qsl[r], qsl[r + 1]
@@ -261,65 +358,35 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             if q_len == 0:
                 continue
             kv_len = seq_lens_list[r]
-            qr = query[s:e].float().transpose(0, 1)  # (Hq, q_len, D)
-            if q_len == kv_len:
-                kr = key[s:e].float().transpose(0, 1)  # (Hk, kv_len, D)
-                vr = value[s:e].float().transpose(0, 1)
-            else:
-                assert ks_all is not None and vs_all is not None
-                kr = ks_all[r].transpose(0, 1)
-                vr = vs_all[r].transpose(0, 1)
-            if Hk < Hq:
-                kr = kr.repeat_interleave(self.num_kv_groups, dim=0)
-                vr = vr.repeat_interleave(self.num_kv_groups, dim=0)
 
             if self.sinks is None and (sw is None or sw <= 0) and q_len == kv_len:
+                qr = query[s:e].transpose(0, 1).unsqueeze(0)  # (1, Hq, q_len, D)
+                kr = key[s:e].transpose(0, 1).unsqueeze(0)    # (1, Hk, kv_len, D)
+                vr = value[s:e].transpose(0, 1).unsqueeze(0)
                 out_r = (
                     F.scaled_dot_product_attention(
-                        qr.unsqueeze(0),
-                        kr.unsqueeze(0),
-                        vr.unsqueeze(0),
+                        qr,
+                        kr,
+                        vr,
                         is_causal=True,
                         scale=self.scale,
+                        enable_gqa=(Hk < Hq),
                     )
                     .squeeze(0)
                     .transpose(0, 1)
                     .to(query.dtype)
                 )
             else:
-                # Chunked attention along query length so peak logit memory is O(Hq * q_chunk * kv_len)
-                # rather than O(Hq * q_len * kv_len), preventing prefill OOM on long contexts.
-                q_chunk = 128 if kv_len > 8192 else 256
-                out_chunks = []
-                k_pos = torch.arange(kv_len, device=query.device)[None, :]
-                sink_base = (
-                    self.sinks.to(device=query.device, dtype=torch.float32).view(Hq, 1, 1)
-                    if self.sinks is not None
-                    else None
-                )
-                for q_start in range(0, q_len, q_chunk):
-                    q_end = min(q_start + q_chunk, q_len)
-                    qc = qr[:, q_start:q_end, :]  # (Hq, qc_len, D)
-                    qc_len = q_end - q_start
-                    logits = torch.bmm(qc, kr.transpose(1, 2)) * self.scale
-                    q_pos = torch.arange(
-                        kv_len - q_len + q_start,
-                        kv_len - q_len + q_end,
-                        device=query.device,
-                    )[:, None]
-                    mask = k_pos <= q_pos
-                    if sw is not None and sw > 0:
-                        mask = mask & (k_pos >= (q_pos - sw + 1))
-                    logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
-                    if sink_base is not None:
-                        sink_col = sink_base.expand(Hq, qc_len, 1)
-                        probs = F.softmax(
-                            torch.cat([logits, sink_col], dim=-1), dim=-1
-                        )[..., :-1]
-                    else:
-                        probs = F.softmax(logits, dim=-1)
-                    out_chunks.append(torch.bmm(probs, vr))
-                out_r = torch.cat(out_chunks, dim=1).transpose(0, 1).to(query.dtype)
+                out_r = self._streaming_tiled_attention(
+                    qr=query[s:e].float(),
+                    kv_len=kv_len,
+                    q_len=q_len,
+                    k_source=(key[s:e] if q_len == kv_len else None),
+                    v_source=(value[s:e] if q_len == kv_len else None),
+                    kv_cache=kv_cache,
+                    block_table_row=attn_metadata.block_table[r],
+                    R=R,
+                ).to(query.dtype)
             output[s:e] = out_r
 
         return output

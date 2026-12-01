@@ -6,16 +6,14 @@ Per-head per-position slot layout in ``kv_cache`` of shape
 ``(num_blocks, block_size, num_kv_heads, slot_size)`` (``uint8``):
 
     [ k_codes (D * k_bits // 8 B)
-    | k_mu    (2 B fp16)
     | k_sc    (2 B fp16)
     | v_codes (D * v_bits // 8 B)
-    | v_mu    (2 B fp16)
     | v_sc    (2 B fp16)
     | pad     (0..3 B to 4-byte alignment) ]
 
 Effective compression vs BF16/FP16 (4*D B/head/tok):
-  - ``manifold_2b2b``:      72 B (D=128, 7.11x) / 136 B (D=256, 7.53x)
-  - ``manifold_5b5b_fp16``: 168 B (D=128, 3.05x) / 328 B (D=256, 3.12x)
+  - ``manifold_2b2b``:       68 B (D=128, 7.53x) / 132 B (D=256, 7.76x)
+  - ``manifold_5b5b_fp16``: 164 B (D=128, 3.12x) / 324 B (D=256, 3.16x)
 
 Bit-packing is LSB-first planar (zero wasted bits):
   - 2-bit: 4 codes -> 1 byte
@@ -30,10 +28,7 @@ import torch
 # Exact optimal N(0, 1) Lloyd-Max distortion delta_b = E[(Z - Q_b(Z))^2]
 # Used for unbiased value scaling: s_unbiased = s_OLS / (1 - delta_b)
 LM_DELTA: dict[int, float] = {
-    1: 0.36338023,
     2: 0.11748021,
-    3: 0.03454184,
-    4: 0.00949744,
     5: 0.00250467,
 }
 
@@ -99,10 +94,8 @@ def slot_offsets(head_dim: int, preset: ManifoldPreset) -> dict[str, tuple[int, 
     out: dict[str, tuple[int, int]] = {}
     for name, sz in (
         ("k_codes", k_cb),
-        ("k_mu", sb),
         ("k_sc", sb),
         ("v_codes", v_cb),
-        ("v_mu", sb),
         ("v_sc", sb),
     ):
         out[name] = (o, o + sz)
@@ -116,19 +109,6 @@ def slot_size(head_dim: int, preset: ManifoldPreset | str) -> int:
         preset = get_manifold_preset(preset)
     offs = slot_offsets(head_dim, preset)
     raw = offs["v_sc"][1]
-    return ((raw + 3) // 4) * 4
-
-
-def mla_slot_size(
-    kv_lora_rank: int = 512,
-    k_pe_dim: int = 64,
-    bits: int = 5,
-    fp16_scales: bool = True,
-) -> int:
-    """Byte size of one MLA latent slot: packed c_kv + FP16 (mu, sc) + BF16 k_pe."""
-    c_cb = (kv_lora_rank * bits) // 8
-    sb = 2
-    raw = c_cb + 2 * sb + k_pe_dim * 2
     return ((raw + 3) // 4) * 4
 
 
@@ -168,7 +148,7 @@ def build_rht_matrix(head_dim: int, device: torch.device | str, seed: int = 1337
     H = H * (head_dim ** -0.5)
     g = torch.Generator(device="cpu").manual_seed(seed + head_dim)
     xi = torch.randint(0, 2, (head_dim,), generator=g, dtype=torch.float32) * 2.0 - 1.0
-    R = xi.unsqueeze(1) * H  # R[i, j] = xi[i] * H[i, j] -> (x @ R) = (x * xi) @ H
+    R = xi.unsqueeze(1) * H
     return R.to(device=torch.device(device), dtype=torch.float32).contiguous()
 
 

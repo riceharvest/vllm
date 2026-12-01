@@ -9,7 +9,6 @@ from vllm.v1.attention.ops.manifold.format import (
     build_rht_matrix,
     get_lloyd_max_codebook,
     get_manifold_preset,
-    mla_slot_size,
     pack_bits,
     slot_offsets,
     slot_size,
@@ -20,8 +19,7 @@ from vllm.v1.attention.ops.manifold.triton_decode import (
 )
 from vllm.v1.attention.ops.manifold.triton_store import (
     manifold_dequant_kv,
-    manifold_mla_dequant,
-    manifold_mla_store,
+    manifold_dequant_slots,
     manifold_store,
 )
 
@@ -33,11 +31,9 @@ __all__ = [
     "get_lloyd_max_codebook",
     "get_manifold_preset",
     "manifold_dequant_kv",
-    "manifold_mla_dequant",
-    "manifold_mla_store",
+    "manifold_dequant_slots",
     "manifold_paged_decode_attention",
     "manifold_store",
-    "mla_slot_size",
     "pack_bits",
     "slot_offsets",
     "slot_size",
