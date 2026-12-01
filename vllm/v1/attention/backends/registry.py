@@ -160,6 +160,8 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     AMX_MLA = "vllm.v1.attention.backends.mla.amx_mla.AMXMLABackend"
     TURBOQUANT = "vllm.v1.attention.backends.turboquant_attn.TurboQuantAttentionBackend"
     ULTRAQUANT = "vllm.v1.attention.backends.ultraquant_attn.UltraQuantAttentionBackend"
+    MANIFOLD_KV = "vllm.v1.attention.backends.manifold_attn.ManifoldAttentionBackend"
+    MANIFOLD_MLA = "vllm.v1.attention.backends.mla.manifold_mla.ManifoldMLABackend"
     # Placeholder for third-party/custom backends - must be registered before use
     # set to None to avoid alias with other backend, whose value is an empty string
     CUSTOM = None

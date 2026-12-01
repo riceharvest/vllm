@@ -57,6 +57,12 @@ class KVQuantMode(IntEnum):
     TURBOQUANT_3BIT_NC = 9
     NVFP4_DS_MLA = 10  # opaque-bytes NVFP4 DS-MLA layouts (FlashMLA sparse)
     ULTRAQUANT_4BIT = 11  # packed FP4 values + UE8M0 group scales
+    # ManifoldKV: Hadamard-rotated Lloyd-Max + unbiased V scale, packed K+V per slot.
+    MANIFOLD_2B2B = 12
+    MANIFOLD_3B2B = 13
+    MANIFOLD_4B4B = 14
+    MANIFOLD_5B4B_FP16 = 15
+    MANIFOLD_5B5B_FP16 = 16
 
     @property
     def is_per_token_head(self) -> bool:
@@ -87,6 +93,17 @@ class KVQuantMode(IntEnum):
         """True for the UltraQuant 4-bit KV-cache format."""
         return self == KVQuantMode.ULTRAQUANT_4BIT
 
+    @property
+    def is_manifold(self) -> bool:
+        """True for any ManifoldKV quantization mode."""
+        return self in (
+            KVQuantMode.MANIFOLD_2B2B,
+            KVQuantMode.MANIFOLD_3B2B,
+            KVQuantMode.MANIFOLD_4B4B,
+            KVQuantMode.MANIFOLD_5B4B_FP16,
+            KVQuantMode.MANIFOLD_5B5B_FP16,
+        )
+
 
 def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     """Map a ``kv_cache_dtype`` string to a :class:`KVQuantMode`."""
@@ -107,6 +124,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode[kv_cache_dtype.upper()]
     if kv_cache_dtype == "ultraquant_4bit":
         return KVQuantMode.ULTRAQUANT_4BIT
+    if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("manifold_"):
+        return KVQuantMode[kv_cache_dtype.upper()]
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"):
         return KVQuantMode.FP8_PER_TENSOR
     return KVQuantMode.NONE
