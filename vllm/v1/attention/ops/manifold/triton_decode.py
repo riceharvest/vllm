@@ -369,9 +369,10 @@ def manifold_paged_decode_attention(
     block_size = kv_cache.shape[1]
     sw = int(sliding_window) if (sliding_window is not None and sliding_window > 0) else 0
 
+    on_gpu = query.is_cuda or getattr(query, "is_xpu", False)
     use_triton_2b = (
         HAVE_TRITON
-        and query.is_cuda
+        and on_gpu
         and preset.k_bits == 2
         and preset.v_bits == 2
         and preset.fp16_scales
@@ -379,7 +380,7 @@ def manifold_paged_decode_attention(
     )
     use_triton_5b = (
         HAVE_TRITON
-        and query.is_cuda
+        and on_gpu
         and preset.k_bits == 5
         and preset.v_bits == 5
         and preset.fp16_scales
