@@ -1,25 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ManifoldKV packed paged slot format, Lloyd-Max codebooks, and bit-packing.
+"""ManifoldKV packed paged slot format, exact symmetric Lloyd-Max codebooks, and bit-packing.
 
 Per-head per-position slot layout in ``kv_cache`` of shape
 ``(num_blocks, block_size, num_kv_heads, slot_size)`` (``uint8``):
 
     [ k_codes (D * k_bits // 8 B)
-    | k_mu    (sc_bytes B)
-    | k_sc    (sc_bytes B)
+    | k_mu    (2 B fp16)
+    | k_sc    (2 B fp16)
     | v_codes (D * v_bits // 8 B)
-    | v_mu    (sc_bytes B)
-    | v_sc    (sc_bytes B)
+    | v_mu    (2 B fp16)
+    | v_sc    (2 B fp16)
     | pad     (0..3 B to 4-byte alignment) ]
 
-where ``sc_bytes = 2`` for FP16 per-token scales (used in 5-bit sub-FP8 modes)
-and ``sc_bytes = 1`` for FP8 E4M3FN scales (used in 2/3/4-bit modes).
+Effective compression vs BF16/FP16 (4*D B/head/tok):
+  - ``manifold_2b2b``:      72 B (D=128, 7.11x) / 136 B (D=256, 7.53x)
+  - ``manifold_5b5b_fp16``: 168 B (D=128, 3.05x) / 328 B (D=256, 3.12x)
 
-Bit-packing is LSB-first planar (zero wasted bits for 2, 3, 4, and 5 bits):
+Bit-packing is LSB-first planar (zero wasted bits):
   - 2-bit: 4 codes -> 1 byte
-  - 3-bit: 8 codes -> 3 bytes
-  - 4-bit: 2 codes -> 1 byte
   - 5-bit: 8 codes -> 5 bytes
 """
 from __future__ import annotations
@@ -28,10 +27,7 @@ from dataclasses import dataclass
 
 import torch
 
-F8 = torch.float8_e4m3fn
-F8_MAX = 448.0
-
-# Exact optimal Gaussian Lloyd-Max distortion delta_b = E[(Z - Q_b(Z))^2]
+# Exact optimal N(0, 1) Lloyd-Max distortion delta_b = E[(Z - Q_b(Z))^2]
 # Used for unbiased value scaling: s_unbiased = s_OLS / (1 - delta_b)
 LM_DELTA: dict[int, float] = {
     1: 0.36338023,
@@ -41,6 +37,21 @@ LM_DELTA: dict[int, float] = {
     5: 0.00250467,
 }
 
+# Exact symmetric N(0, 1) Lloyd-Max centroids (Max 1960 / Panter-Dite)
+_SYMMETRIC_CB_2: tuple[float, ...] = (
+    -1.5104176, -0.4527800, 0.4527800, 1.5104176,
+)
+_SYMMETRIC_CB_5: tuple[float, ...] = (
+    -3.0311265, -2.4289942, -2.0356550, -1.7348763,
+    -1.4887539, -1.2799169, -1.0984281, -0.9381536,
+    -0.7947544, -0.6649221, -0.5460368, -0.4358759,
+    -0.3326081, -0.2343940, -0.1394603, -0.0463043,
+     0.0463043,  0.1394603,  0.2343940,  0.3326081,
+     0.4358759,  0.5460368,  0.6649221,  0.7947544,
+     0.9381536,  1.0984281,  1.2799169,  1.4887539,
+     1.7348763,  2.0356550,  2.4289942,  3.0311265,
+)
+
 _LM_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
@@ -49,23 +60,20 @@ class ManifoldPreset:
     name: str
     k_bits: int
     v_bits: int
-    fp16_scales: bool = False
+    fp16_scales: bool = True
     v_unbiased: bool = True
 
     @property
     def scale_bytes(self) -> int:
-        return 2 if self.fp16_scales else 1
+        return 2
 
     @property
     def scale_dtype(self) -> torch.dtype:
-        return torch.float16 if self.fp16_scales else F8
+        return torch.float16
 
 
 MANIFOLD_PRESETS: dict[str, ManifoldPreset] = {
     "manifold_2b2b": ManifoldPreset("manifold_2b2b", k_bits=2, v_bits=2, fp16_scales=True),
-    "manifold_3b2b": ManifoldPreset("manifold_3b2b", k_bits=3, v_bits=2, fp16_scales=True),
-    "manifold_4b4b": ManifoldPreset("manifold_4b4b", k_bits=4, v_bits=4, fp16_scales=True),
-    "manifold_5b4b_fp16": ManifoldPreset("manifold_5b4b_fp16", k_bits=5, v_bits=4, fp16_scales=True),
     "manifold_5b5b_fp16": ManifoldPreset("manifold_5b5b_fp16", k_bits=5, v_bits=5, fp16_scales=True),
 }
 
@@ -117,9 +125,9 @@ def mla_slot_size(
     bits: int = 5,
     fp16_scales: bool = True,
 ) -> int:
-    """Byte size of one MLA latent slot: packed c_kv + (mu, sc) + BF16 k_pe."""
+    """Byte size of one MLA latent slot: packed c_kv + FP16 (mu, sc) + BF16 k_pe."""
     c_cb = (kv_lora_rank * bits) // 8
-    sb = 2 if fp16_scales else 1
+    sb = 2
     raw = c_cb + 2 * sb + k_pe_dim * 2
     return ((raw + 3) // 4) * 4
 
@@ -127,38 +135,41 @@ def mla_slot_size(
 def get_lloyd_max_codebook(
     bits: int, device: torch.device | str
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(centroids[2^b], thresholds[2^b - 1])`` for N(0, 1) Lloyd-Max."""
+    """Return exact symmetric ``(centroids[2^b], thresholds[2^b - 1])`` for N(0, 1)."""
     dev = torch.device(device)
     key = (bits, str(dev))
     if key in _LM_CACHE:
         return _LM_CACHE[key]
-    K = 1 << bits
-    # Dense Gaussian quadrature grid (exact to <1e-6 for b <= 5)
-    grid = torch.linspace(-5.5, 5.5, 40001, dtype=torch.float64)
-    pdf = torch.exp(-0.5 * grid * grid)
-    cdf = torch.cumsum(pdf, dim=0)
-    cdf = cdf / cdf[-1]
-    q = (torch.arange(K, dtype=torch.float64) + 0.5) / K
-    idx = torch.searchsorted(cdf, q).clamp(0, len(grid) - 1)
-    c = grid[idx].clone()
-    for _ in range(80):
-        t = 0.5 * (c[:-1] + c[1:])
-        b_idx = torch.searchsorted(grid, t)
-        bounds = torch.cat([torch.tensor([0]), b_idx, torch.tensor([len(grid)])])
-        c_new = c.clone()
-        for k in range(K):
-            s, e = int(bounds[k].item()), int(bounds[k + 1].item())
-            if e > s:
-                w = pdf[s:e]
-                c_new[k] = (w * grid[s:e]).sum() / w.sum()
-        if torch.max(torch.abs(c_new - c)).item() < 1e-10:
-            c = c_new
-            break
-        c = c_new
+    if bits == 2:
+        c = torch.tensor(_SYMMETRIC_CB_2, device=dev, dtype=torch.float32)
+    elif bits == 5:
+        c = torch.tensor(_SYMMETRIC_CB_5, device=dev, dtype=torch.float32)
+    else:
+        raise ValueError(f"Unsupported ManifoldKV bit-width {bits}; expected 2 or 5")
     t = 0.5 * (c[:-1] + c[1:])
-    res = (c.to(device=dev, dtype=torch.float32), t.to(device=dev, dtype=torch.float32))
+    res = (c, t)
     _LM_CACHE[key] = res
     return res
+
+
+def build_rht_matrix(head_dim: int, device: torch.device | str, seed: int = 1337) -> torch.Tensor:
+    """Build orthonormal Randomized Hadamard Transform matrix ``R = diag(xi) @ H_D``.
+
+    Applying ``x @ R`` flips input signs by deterministic Rademacher ``xi in {-1, +1}^D``
+    before the orthonormal Sylvester Hadamard transform ``H_D``, preventing DC or periodic
+    channel outliers from piling into Walsh coordinate 0.
+    Inverse transform is ``y @ R.T``.
+    """
+    if head_dim <= 0 or (head_dim & (head_dim - 1)) != 0:
+        raise ValueError(f"ManifoldKV requires power-of-two head_dim, got {head_dim}")
+    H = torch.tensor([[1.0]], dtype=torch.float32)
+    while H.shape[0] < head_dim:
+        H = torch.cat([torch.cat([H, H], 1), torch.cat([H, -H], 1)], 0)
+    H = H * (head_dim ** -0.5)
+    g = torch.Generator(device="cpu").manual_seed(seed + head_dim)
+    xi = torch.randint(0, 2, (head_dim,), generator=g, dtype=torch.float32) * 2.0 - 1.0
+    R = xi.unsqueeze(1) * H  # R[i, j] = xi[i] * H[i, j] -> (x @ R) = (x * xi) @ H
+    return R.to(device=torch.device(device), dtype=torch.float32).contiguous()
 
 
 def pack_bits(codes: torch.Tensor, bits: int) -> torch.Tensor:
@@ -168,25 +179,6 @@ def pack_bits(codes: torch.Tensor, bits: int) -> torch.Tensor:
     if bits == 2:
         g = c.reshape(*lead, D // 4, 4)
         return (g[..., 0] | (g[..., 1] << 2) | (g[..., 2] << 4) | (g[..., 3] << 6)).contiguous()
-    if bits == 4:
-        g = c.reshape(*lead, D // 2, 2)
-        return (g[..., 0] | (g[..., 1] << 4)).contiguous()
-    if bits == 3:
-        g = c.reshape(*lead, D // 8, 8).to(torch.int32)
-        w = (
-            g[..., 0]
-            | (g[..., 1] << 3)
-            | (g[..., 2] << 6)
-            | (g[..., 3] << 9)
-            | (g[..., 4] << 12)
-            | (g[..., 5] << 15)
-            | (g[..., 6] << 18)
-            | (g[..., 7] << 21)
-        )
-        b0 = (w & 0xFF).to(torch.uint8)
-        b1 = ((w >> 8) & 0xFF).to(torch.uint8)
-        b2 = ((w >> 16) & 0xFF).to(torch.uint8)
-        return torch.stack([b0, b1, b2], dim=-1).reshape(*lead, (D * 3) // 8).contiguous()
     if bits == 5:
         g = c.reshape(*lead, D // 8, 8).to(torch.int64)
         w = (
@@ -201,7 +193,7 @@ def pack_bits(codes: torch.Tensor, bits: int) -> torch.Tensor:
         )
         bs = [((w >> (8 * i)) & 0xFF).to(torch.uint8) for i in range(5)]
         return torch.stack(bs, dim=-1).reshape(*lead, (D * 5) // 8).contiguous()
-    raise ValueError(f"Unsupported bit-width {bits}; expected one of 2, 3, 4, 5")
+    raise ValueError(f"Unsupported bit-width {bits}; expected 2 or 5")
 
 
 def unpack_bits(packed: torch.Tensor, bits: int, D: int) -> torch.Tensor:
@@ -214,15 +206,6 @@ def unpack_bits(packed: torch.Tensor, bits: int, D: int) -> torch.Tensor:
         c2 = (p >> 4) & 0x03
         c3 = (p >> 6) & 0x03
         return torch.stack([c0, c1, c2, c3], dim=-1).reshape(*lead, D).to(torch.long)
-    if bits == 4:
-        c0 = p & 0x0F
-        c1 = (p >> 4) & 0x0F
-        return torch.stack([c0, c1], dim=-1).reshape(*lead, D).to(torch.long)
-    if bits == 3:
-        g = p.reshape(*lead, D // 8, 3).to(torch.int32)
-        w = g[..., 0] | (g[..., 1] << 8) | (g[..., 2] << 16)
-        cs = [(w >> (3 * i)) & 0x07 for i in range(8)]
-        return torch.stack(cs, dim=-1).reshape(*lead, D).to(torch.long)
     if bits == 5:
         g = p.reshape(*lead, D // 8, 5).to(torch.int64)
         w = (
@@ -234,4 +217,4 @@ def unpack_bits(packed: torch.Tensor, bits: int, D: int) -> torch.Tensor:
         )
         cs = [(w >> (5 * i)) & 0x1F for i in range(8)]
         return torch.stack(cs, dim=-1).reshape(*lead, D).to(torch.long)
-    raise ValueError(f"Unsupported bit-width {bits}; expected one of 2, 3, 4, 5")
+    raise ValueError(f"Unsupported bit-width {bits}; expected 2 or 5")

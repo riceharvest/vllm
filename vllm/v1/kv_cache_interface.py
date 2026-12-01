@@ -57,12 +57,9 @@ class KVQuantMode(IntEnum):
     TURBOQUANT_3BIT_NC = 9
     NVFP4_DS_MLA = 10  # opaque-bytes NVFP4 DS-MLA layouts (FlashMLA sparse)
     ULTRAQUANT_4BIT = 11  # packed FP4 values + UE8M0 group scales
-    # ManifoldKV: Hadamard-rotated Lloyd-Max + unbiased V scale, packed K+V per slot.
+    # ManifoldKV: RHT-rotated Lloyd-Max + unbiased V scale, packed K+V per slot.
     MANIFOLD_2B2B = 12
-    MANIFOLD_3B2B = 13
-    MANIFOLD_4B4B = 14
-    MANIFOLD_5B4B_FP16 = 15
-    MANIFOLD_5B5B_FP16 = 16
+    MANIFOLD_5B5B_FP16 = 13
 
     @property
     def is_per_token_head(self) -> bool:
@@ -98,9 +95,6 @@ class KVQuantMode(IntEnum):
         """True for any ManifoldKV quantization mode."""
         return self in (
             KVQuantMode.MANIFOLD_2B2B,
-            KVQuantMode.MANIFOLD_3B2B,
-            KVQuantMode.MANIFOLD_4B4B,
-            KVQuantMode.MANIFOLD_5B4B_FP16,
             KVQuantMode.MANIFOLD_5B5B_FP16,
         )
 

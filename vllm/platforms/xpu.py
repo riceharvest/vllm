@@ -153,9 +153,6 @@ class XPUPlatform(Platform):
             logger.info_once("Using TurboQuant attention backend.")
             return AttentionBackendEnum.TURBOQUANT.get_path()
         if kv_cache_dtype is not None and kv_cache_dtype.startswith("manifold_"):
-            if attn_selector_config.use_mla:
-                logger.info_once("Using ManifoldKV MLA attention backend.")
-                return AttentionBackendEnum.MANIFOLD_MLA.get_path()
             logger.info_once("Using ManifoldKV attention backend.")
             return AttentionBackendEnum.MANIFOLD_KV.get_path()
 

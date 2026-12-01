@@ -1,17 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused split-K FlashDecoding paged Triton decode attention for ManifoldKV.
+"""Fused split-K FlashDecoding paged Triton decode attention for ManifoldKV (CUDA & XPU).
 
-Key property: Because H_D is orthonormal (H_D @ H_D^T = I), inner products are
-rotation-invariant:
-    <Q, K> = <Q @ H_D, K @ H_D> = <Q_rot, K_rot>
-and attention output is linear in V:
-    sum_t p_t V_t = (sum_t p_t V_rot,t) @ H_D.
+Because R = diag(xi) @ H_D is orthonormal (R @ R^T = I), inner products are
+rotation-invariant (<Q, K> = <Q @ R, K @ R>) and attention output is linear in V:
+    sum_t p_t V_t = (sum_t p_t V_rot,t) @ R^T.
 
 Split-K FlashDecoding parallelizes the sequence dimension across ``NUM_SPLITS``
-thread blocks per ``(batch, head)``, saturating all SMs at 4K-128K context with
-zero full-KV materialization, then reduces partial ``(acc_s, lse_s)`` in fp32
-(including optional learned sink logits) and rotates back once by H_D.
+thread blocks per ``(batch, head)``, saturating all SMs/XMX cores on CUDA and
+Intel XPU with zero full-KV materialization and zero CPU-GPU host syncs.
 """
 from __future__ import annotations
 
@@ -33,21 +30,8 @@ try:
 except Exception:
     HAVE_TRITON = False
 
-_FP8_LUT_CACHE: dict[str, torch.Tensor] = {}
-
-
-def _get_fp8_e4m3_lut(device: torch.device | str) -> torch.Tensor:
-    """256-entry uint8 -> float32 LUT for FP8 E4M3FN (SM75/SM86/SM89/SM90/ROCm/XPU)."""
-    key = str(torch.device(device))
-    if key not in _FP8_LUT_CACHE:
-        lut = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
-        lut = torch.nan_to_num(lut, nan=0.0, posinf=448.0, neginf=-448.0)
-        _FP8_LUT_CACHE[key] = lut.to(device=device, dtype=torch.float32).contiguous()
-    return _FP8_LUT_CACHE[key]
-
 
 def _choose_num_splits(B: int, Hq: int, max_seq_len: int) -> int:
-    """Pick split-K count to saturate SMs without launch overhead on short sequences."""
     if max_seq_len < 256:
         return 1
     if max_seq_len < 1024:
@@ -67,7 +51,6 @@ if HAVE_TRITON:
         seq_lens_ptr,  # (B,) int32
         cb_k_ptr,  # (4,) fp32
         cb_v_ptr,  # (4,) fp32
-        fp8_lut_ptr,  # (256,) fp32
         mid_o_ptr,  # (B, Hq, NUM_SPLITS, D) fp32
         mid_lse_ptr,  # (B, Hq, NUM_SPLITS) fp32
         scale,
@@ -354,7 +337,7 @@ def manifold_paged_decode_attention(
     kv_cache: torch.Tensor,  # (num_blocks, block_size, Hk, slot_size) uint8
     block_table: torch.Tensor,  # (B, max_num_blocks) int32
     seq_lens: torch.Tensor,  # (B,) int32
-    H_mat: torch.Tensor,  # (D, D)
+    R_mat: torch.Tensor,  # (D, D) forward RHT matrix; inverse is R_mat.T
     preset: ManifoldPreset,
     scale: float,
     sliding_window: int | None = None,
@@ -371,30 +354,13 @@ def manifold_paged_decode_attention(
     sw = int(sliding_window) if (sliding_window is not None and sliding_window > 0) else 0
 
     on_gpu = query.is_cuda or getattr(query, "is_xpu", False)
-    use_triton_2b = (
-        HAVE_TRITON
-        and on_gpu
-        and preset.k_bits == 2
-        and preset.v_bits == 2
-        and preset.fp16_scales
-        and (D & (D - 1)) == 0
-    )
-    use_triton_5b = (
-        HAVE_TRITON
-        and on_gpu
-        and preset.k_bits == 5
-        and preset.v_bits == 5
-        and preset.fp16_scales
-        and (D & (D - 1)) == 0
-    )
-
-    if use_triton_2b or use_triton_5b:
-        H = H_mat.to(device=query.device, dtype=torch.float32)
-        q_rot = torch.matmul(query.float(), H).contiguous()
+    if HAVE_TRITON and on_gpu and (D & (D - 1)) == 0 and preset.k_bits == preset.v_bits:
+        assert kv_cache.is_contiguous(), "kv_cache must be contiguous"
+        R = R_mat.to(device=query.device, dtype=torch.float32)
+        q_rot = torch.matmul(query.float(), R).contiguous()
         cb_k, _ = get_lloyd_max_codebook(preset.k_bits, query.device)
         cb_v, _ = get_lloyd_max_codebook(preset.v_bits, query.device)
         offs = slot_offsets(D, preset)
-        kv_c = kv_cache.contiguous()
         bt = block_table.to(torch.int32).contiguous()
         sl = seq_lens.to(torch.int32).contiguous()
 
@@ -403,99 +369,67 @@ def manifold_paged_decode_attention(
         elif max_seq_len is not None:
             ns = _choose_num_splits(B, Hq, max_seq_len)
         else:
-            ns = 8  # Graph-safe default without CPU-GPU .item() sync
+            ns = 8
+
         mid_o = torch.zeros((B, Hq, ns, D), device=query.device, dtype=torch.float32)
         mid_lse = torch.full((B, Hq, ns), float("-inf"), device=query.device, dtype=torch.float32)
 
-        if use_triton_2b:
-            fp8_lut = _get_fp8_e4m3_lut(query.device)
-            _manifold_paged_decode_2b_splitk_kernel[(B, Hq, ns)](
-                q_rot,
-                kv_c,
-                bt,
-                sl,
-                cb_k,
-                cb_v,
-                fp8_lut,
-                mid_o,
-                mid_lse,
-                scale,
-                q_rot.stride(0),
-                q_rot.stride(1),
-                kv_c.stride(0),
-                kv_c.stride(1),
-                kv_c.stride(2),
-                bt.stride(0),
-                mid_o.stride(0),
-                mid_o.stride(1),
-                mid_o.stride(2),
-                mid_lse.stride(0),
-                mid_lse.stride(1),
-                K_OFF=offs["k_codes"][0],
-                KMU_OFF=offs["k_mu"][0],
-                KSC_OFF=offs["k_sc"][0],
-                V_OFF=offs["v_codes"][0],
-                VMU_OFF=offs["v_mu"][0],
-                VSC_OFF=offs["v_sc"][0],
-                NUM_KV_GROUPS=num_kv_groups,
-                BLOCK_SIZE=block_size,
-                HEAD_DIM=D,
-                NUM_SPLITS=ns,
-                SLIDING_WINDOW=sw,
-            )
-        else:
-            _manifold_paged_decode_5b_splitk_kernel[(B, Hq, ns)](
-                q_rot,
-                kv_c,
-                bt,
-                sl,
-                cb_k,
-                cb_v,
-                mid_o,
-                mid_lse,
-                scale,
-                q_rot.stride(0),
-                q_rot.stride(1),
-                kv_c.stride(0),
-                kv_c.stride(1),
-                kv_c.stride(2),
-                bt.stride(0),
-                mid_o.stride(0),
-                mid_o.stride(1),
-                mid_o.stride(2),
-                mid_lse.stride(0),
-                mid_lse.stride(1),
-                K_OFF=offs["k_codes"][0],
-                KMU_OFF=offs["k_mu"][0],
-                KSC_OFF=offs["k_sc"][0],
-                V_OFF=offs["v_codes"][0],
-                VMU_OFF=offs["v_mu"][0],
-                VSC_OFF=offs["v_sc"][0],
-                NUM_KV_GROUPS=num_kv_groups,
-                BLOCK_SIZE=block_size,
-                HEAD_DIM=D,
-                NUM_SPLITS=ns,
-                SLIDING_WINDOW=sw,
-            )
+        kernel = (
+            _manifold_paged_decode_2b_splitk_kernel
+            if preset.k_bits == 2
+            else _manifold_paged_decode_5b_splitk_kernel
+        )
+        kernel[(B, Hq, ns)](
+            q_rot,
+            kv_cache,
+            bt,
+            sl,
+            cb_k,
+            cb_v,
+            mid_o,
+            mid_lse,
+            scale,
+            q_rot.stride(0),
+            q_rot.stride(1),
+            kv_cache.stride(0),
+            kv_cache.stride(1),
+            kv_cache.stride(2),
+            bt.stride(0),
+            mid_o.stride(0),
+            mid_o.stride(1),
+            mid_o.stride(2),
+            mid_lse.stride(0),
+            mid_lse.stride(1),
+            K_OFF=offs["k_codes"][0],
+            KMU_OFF=offs["k_mu"][0],
+            KSC_OFF=offs["k_sc"][0],
+            V_OFF=offs["v_codes"][0],
+            VMU_OFF=offs["v_mu"][0],
+            VSC_OFF=offs["v_sc"][0],
+            NUM_KV_GROUPS=num_kv_groups,
+            BLOCK_SIZE=block_size,
+            HEAD_DIM=D,
+            NUM_SPLITS=ns,
+            SLIDING_WINDOW=sw,
+        )
 
-        # Exact split-K LSE reduction (with optional learned sink logit)
         if sinks is not None:
             sink_lse = sinks.to(device=query.device, dtype=torch.float32).view(1, Hq, 1).expand(B, Hq, 1)
-            all_lse = torch.cat([mid_lse, sink_lse], dim=-1)  # (B, Hq, ns + 1)
-            probs = torch.softmax(all_lse, dim=-1)[..., :ns]  # (B, Hq, ns)
+            all_lse = torch.cat([mid_lse, sink_lse], dim=-1)
+            probs = torch.softmax(all_lse, dim=-1)[..., :ns]
         else:
-            probs = torch.softmax(mid_lse, dim=-1)  # (B, Hq, ns)
+            probs = torch.softmax(mid_lse, dim=-1)
         probs = torch.nan_to_num(probs, nan=0.0)
-        out_rot = torch.sum(mid_o * probs.unsqueeze(-1), dim=2)  # (B, Hq, D)
-        res = torch.matmul(out_rot, H).to(query.dtype)
+        out_rot = torch.sum(mid_o * probs.unsqueeze(-1), dim=2)
+        res = torch.matmul(out_rot, R.T.contiguous()).to(query.dtype)
         if out is not None:
             out.copy_(res)
             return out
         return res
 
-    # Exact PyTorch fallback (XPU, CPU, 3b/4b, asymmetric 5b4b/3b2b)
+    # Exact CPU reference fallback
     ks, vs = manifold_dequant_kv(
-        kv_cache, block_table, seq_lens, D, H_mat, preset, out_dtype=torch.float32
+        kv_cache, block_table, seq_lens, D, R_mat, preset, out_dtype=torch.float32
     )
     res = torch.zeros((B, Hq, D), device=query.device, dtype=query.dtype)
     for b in range(B):
