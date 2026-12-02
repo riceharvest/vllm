@@ -68,6 +68,7 @@ def _manifold_rel_attn_2b_kernel(
     SPLIT_MODE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    DRAFT: tl.constexpr = False,
 ):
     TOKENS: tl.constexpr = BLOCK_M // G
     E_PAD: tl.constexpr = E + 256
@@ -92,9 +93,14 @@ def _manifold_rel_attn_2b_kernel(
     row_valid = (rows < TOKENS * G) & (tok < q_len)
     head = kv_head * G + rows % G
     token = (q_start + tok).to(tl.int64)
-    pos = past + tok
-    pos_lo = past + first_tok
-    pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
+    if DRAFT:
+        pos = tl.zeros([BLOCK_M], tl.int32) + seqlen_k - 1
+        pos_lo = seqlen_k - 1
+        pos_hi = seqlen_k - 1
+    else:
+        pos = past + tok
+        pos_lo = past + first_tok
+        pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
 
     n_lo = 0
     if WINDOW > 0:
@@ -120,9 +126,10 @@ def _manifold_rel_attn_2b_kernel(
     v_c2 = tl.load(CbV + 2).to(tl.float16)
     v_c3 = tl.load(CbV + 3).to(tl.float16)
 
-    tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
-    rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
-    rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
+    if not DRAFT:
+        tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
+        rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
+        rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
 
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
@@ -180,10 +187,11 @@ def _manifold_rel_attn_2b_kernel(
         visible = (dist >= 0) & key_valid[None, :]
         if WINDOW > 0:
             visible &= dist < WINDOW
-        if pos_lo - (pos0 + BLOCK_N - 1) < E:
-            in_extent = visible & (dist < E) & row_valid[:, None]
-            bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
-            s += bias.to(tl.float32) * LOG2E
+        if not DRAFT:
+            if pos_lo - (pos0 + BLOCK_N - 1) < E:
+                in_extent = visible & (dist < E) & row_valid[:, None]
+                bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
+                s += bias.to(tl.float32) * LOG2E
         s = tl.where(visible, s, float("-inf"))
 
         m_new = tl.maximum(m_i, tl.max(s, 1))
@@ -273,6 +281,7 @@ def _manifold_rel_attn_5b_kernel(
     SPLIT_MODE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    DRAFT: tl.constexpr = False,
 ):
     TOKENS: tl.constexpr = BLOCK_M // G
     E_PAD: tl.constexpr = E + 256
@@ -297,9 +306,14 @@ def _manifold_rel_attn_5b_kernel(
     row_valid = (rows < TOKENS * G) & (tok < q_len)
     head = kv_head * G + rows % G
     token = (q_start + tok).to(tl.int64)
-    pos = past + tok
-    pos_lo = past + first_tok
-    pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
+    if DRAFT:
+        pos = tl.zeros([BLOCK_M], tl.int32) + seqlen_k - 1
+        pos_lo = seqlen_k - 1
+        pos_hi = seqlen_k - 1
+    else:
+        pos = past + tok
+        pos_lo = past + first_tok
+        pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
 
     n_lo = 0
     if WINDOW > 0:
@@ -320,9 +334,10 @@ def _manifold_rel_attn_5b_kernel(
     q6 = tl.load(q_base + g[None, :] * 8 + 6, mask=row_valid[:, None], other=0.0).to(tl.float16)
     q7 = tl.load(q_base + g[None, :] * 8 + 7, mask=row_valid[:, None], other=0.0).to(tl.float16)
 
-    tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
-    rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
-    rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
+    if not DRAFT:
+        tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
+        rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
+        rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
 
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
@@ -395,10 +410,11 @@ def _manifold_rel_attn_5b_kernel(
         visible = (dist >= 0) & key_valid[None, :]
         if WINDOW > 0:
             visible &= dist < WINDOW
-        if pos_lo - (pos0 + BLOCK_N - 1) < E:
-            in_extent = visible & (dist < E) & row_valid[:, None]
-            bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
-            s += bias.to(tl.float32) * LOG2E
+        if not DRAFT:
+            if pos_lo - (pos0 + BLOCK_N - 1) < E:
+                in_extent = visible & (dist < E) & row_valid[:, None]
+                bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
+                s += bias.to(tl.float32) * LOG2E
         s = tl.where(visible, s, float("-inf"))
 
         m_new = tl.maximum(m_i, tl.max(s, 1))
@@ -470,9 +486,9 @@ def _manifold_rel_attn_5b_kernel(
 def manifold_rel_attention(
     q: torch.Tensor,
     kv_packed: torch.Tensor,
-    rel_logits: torch.Tensor,
-    gate: torch.Tensor,
-    sinks: torch.Tensor,
+    rel_logits: torch.Tensor | None,
+    gate: torch.Tensor | None,
+    sinks: torch.Tensor | None,
     out: torch.Tensor,
     *,
     H_mat: torch.Tensor,
@@ -485,8 +501,10 @@ def manifold_rel_attention(
     window: int,
     num_splits: int = 1,
     num_actual_tokens: int | None = None,
+    draft: bool = False,
 ) -> None:
-    """Compute Inkling2 relative-bias gated attention directly from packed ManifoldKV."""
+    """Compute Inkling2 relative-bias gated attention (or DSpark draft attention)
+    directly from packed ManifoldKV."""
     num_tokens, num_heads, head_dim = q.shape
     if num_tokens == 0 or max_query_len == 0:
         return
@@ -495,7 +513,7 @@ def manifold_rel_attention(
     num_reqs = cu_seqlens_q.shape[0] - 1
     page, num_kv_heads = kv_packed.shape[1], kv_packed.shape[2]
     g_ratio = num_heads // num_kv_heads
-    rel_extent = rel_logits.shape[2] - 256
+    rel_extent = 0 if (draft or rel_logits is None) else rel_logits.shape[2] - 256
     block_m = 32
     block_n = 16
     tokens_per_m = block_m // g_ratio
@@ -509,6 +527,8 @@ def manifold_rel_attention(
 
     # Rotate Q once: (T, Hq, D) @ (D, D) -> (T, Hq, D)
     q_rot = torch.matmul(q.to(H_mat.dtype), H_mat).to(q.dtype).contiguous()
+    rel_ptr = q_rot if (draft or rel_logits is None) else rel_logits
+    stride_rel_t = 0 if (draft or rel_logits is None) else rel_logits.stride(0)
     kernel = (
         _manifold_rel_attn_2b_kernel
         if preset.k_bits == 2
@@ -531,7 +551,7 @@ def manifold_rel_attention(
         kernel[grid](
             q_rot,
             kv_packed,
-            rel_logits,
+            rel_ptr,
             cb_k,
             cb_v,
             block_table,
@@ -547,7 +567,7 @@ def manifold_rel_attention(
             kv_packed.stride(0),
             kv_packed.stride(1),
             kv_packed.stride(2),
-            rel_logits.stride(0),
+            stride_rel_t,
             block_table.stride(0),
             o_rot.stride(0),
             o_rot.stride(1),
@@ -566,6 +586,7 @@ def manifold_rel_attention(
             SPLIT_MODE=False,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
+            DRAFT=draft,
         )
         lse = lse.t().contiguous()
     else:
@@ -582,7 +603,7 @@ def manifold_rel_attention(
         kernel[grid](
             q_rot,
             kv_packed,
-            rel_logits,
+            rel_ptr,
             cb_k,
             cb_v,
             block_table,
@@ -598,7 +619,7 @@ def manifold_rel_attention(
             kv_packed.stride(0),
             kv_packed.stride(1),
             kv_packed.stride(2),
-            rel_logits.stride(0),
+            stride_rel_t,
             block_table.stride(0),
             0,
             0,
@@ -617,6 +638,7 @@ def manifold_rel_attention(
             SPLIT_MODE=True,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
+            DRAFT=draft,
         )
         # Combine splits in rotated basis (XPU-graph-safe, pure tensor ops)
         lse_max = lse_part.max(dim=0, keepdim=True).values
@@ -634,8 +656,14 @@ def manifold_rel_attention(
         )
         lse = (lse2 * _LN2).contiguous()
 
-    # Unrotate back to original basis and apply gate + sink
+    # Unrotate back to original basis
     o_unrot = torch.matmul(o_rot.to(H_mat.dtype), H_mat.t()).to(torch.float32)
-    gate_sink(o_unrot, gate, lse, sinks, out)
+    if draft:
+        out[:num_actual_tokens].copy_(
+            o_unrot[:num_actual_tokens].to(out.dtype).reshape(num_actual_tokens, -1)
+        )
+    else:
+        assert gate is not None and sinks is not None
+        gate_sink(o_unrot, gate, lse, sinks, out)
     if num_actual_tokens < out.shape[0]:
         out[num_actual_tokens:].zero_()

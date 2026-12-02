@@ -8,6 +8,7 @@ from typing import cast
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -30,9 +31,11 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionImpl,
     FlashAttentionMetadata,
 )
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from ..configs import Inkling2DSparkConfig
 from ..speculator_config import Inkling2DSparkSpeculatorConfig
+from .attention import _kv_cache_layer_config
 from .ops.attention import block_decode_attention, plan_decode_attention
 from .ops.dspark import (
     add_softcap,
@@ -68,6 +71,18 @@ def all_reduce_add_rmsnorm(
     return norm(tensor_model_parallel_all_reduce(x), residual)
 
 
+class _ManifoldDraftAttention(Attention):
+    """Attention wrapper whose KV cache spec matches Inkling2's packed ManifoldKV."""
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return _kv_cache_layer_config(
+            vllm_config,
+            self.num_kv_heads,
+            self.head_size,
+            self.sliding_window,
+        )
+
+
 class Inkling2DraftSelfAttention(nn.Module):
     def __init__(
         self, config: Inkling2DSparkConfig, is_local: bool, prefix: str
@@ -83,6 +98,19 @@ class Inkling2DraftSelfAttention(nn.Module):
         self.eps = config.rms_norm_eps
         self.block = config.draft_block_size
         self.is_local = is_local
+        self._manifold_preset = None
+        self._manifold_slot_size = 0
+        self._manifold_H: torch.Tensor | None = None
+        if envs.VLLM_INKLING2_MANIFOLD_KV:
+            from vllm.v1.attention.ops.manifold.format import (
+                get_manifold_preset,
+                slot_size,
+            )
+
+            self._manifold_preset = get_manifold_preset(envs.VLLM_INKLING2_MANIFOLD_KV)
+            self._manifold_slot_size = slot_size(
+                self.head_dim, self._manifold_preset
+            )
         self.qkv_proj = QKVParallelLinear(
             hidden,
             self.head_dim,
@@ -106,7 +134,10 @@ class Inkling2DraftSelfAttention(nn.Module):
         self.q_norm = _RMSNorm(self.head_dim, self.eps)
         self.k_norm = _RMSNorm(self.head_dim, self.eps)
         self.k_norm_ctx = _RMSNorm(self.head_dim, self.eps)
-        self.attn = Attention(
+        attn_cls = (
+            _ManifoldDraftAttention if self._manifold_preset is not None else Attention
+        )
+        self.attn = attn_cls(
             self.num_heads,
             self.head_dim,
             self.head_dim**-0.5,
@@ -130,9 +161,39 @@ class Inkling2DraftSelfAttention(nn.Module):
             return None
         return cast(FlashAttentionMetadata, attn_metadata[self.attn.layer_name])
 
+    def _packed_kv(self) -> torch.Tensor:
+        kv_u8 = self.attn.kv_cache.view(torch.uint8)
+        if kv_u8.ndim == 4 and kv_u8.shape[3] >= self._manifold_slot_size:
+            if kv_u8.shape[2] == self.num_kv_heads:
+                return kv_u8
+            if kv_u8.shape[1] == self.num_kv_heads:
+                return kv_u8.transpose(1, 2)
+        nb = kv_u8.shape[0]
+        page = kv_u8.numel() // (nb * self.num_kv_heads * self._manifold_slot_size)
+        return kv_u8.view(nb, page, self.num_kv_heads, self._manifold_slot_size)
+
+    def _get_manifold_H(self, device: torch.device) -> torch.Tensor:
+        if self._manifold_H is None or self._manifold_H.device != device:
+            from vllm.v1.attention.ops.manifold.format import build_rht_matrix
+
+            self._manifold_H = build_rht_matrix(self.head_dim, device)
+        return self._manifold_H
+
     def _write_kv(
         self, k: torch.Tensor, v: torch.Tensor, slot_mapping: torch.Tensor
     ) -> None:
+        if self._manifold_preset is not None:
+            from vllm.v1.attention.ops.manifold.triton_store import manifold_store
+
+            manifold_store(
+                k,
+                v,
+                self._packed_kv(),
+                slot_mapping,
+                self._get_manifold_H(k.device),
+                self._manifold_preset,
+            )
+            return
         impl = cast(FlashAttentionImpl, self.attn.impl)
         impl.do_kv_cache_update(self.attn, k, v, self.attn.kv_cache, slot_mapping)
 
@@ -179,7 +240,6 @@ class Inkling2DraftSelfAttention(nn.Module):
                 v.view(-1, self.num_kv_heads, self.head_dim),
                 md.slot_mapping[: q.shape[0]],
             )
-            key_cache, value_cache = self._split_kv()
             num_reqs = min(q.shape[0] // self.block, md.seq_lens.shape[0])
             num_tokens = num_reqs * self.block
             num_splits = max(
@@ -193,18 +253,41 @@ class Inkling2DraftSelfAttention(nn.Module):
                     self.window,
                 ),
             )
-            block_decode_attention(
-                q[:num_tokens].view(num_tokens, self.num_heads, self.head_dim),
-                key_cache,
-                value_cache,
-                out[:num_tokens],
-                block_table=md.block_table[:num_reqs],
-                cache_seqlens=md.seq_lens[:num_reqs],
-                cu_seqlens_q=self.cu_seqlens_q[: num_reqs + 1],
-                block=self.block,
-                window=self.window,
-                num_splits=num_splits,
-            )
+            if self._manifold_preset is not None:
+                from .ops.manifold_rel_attn import manifold_rel_attention
+
+                manifold_rel_attention(
+                    q[:num_tokens].view(num_tokens, self.num_heads, self.head_dim),
+                    self._packed_kv(),
+                    None,
+                    None,
+                    None,
+                    out[:num_tokens],
+                    H_mat=self._get_manifold_H(q.device),
+                    preset=self._manifold_preset,
+                    block_table=md.block_table[:num_reqs],
+                    cache_seqlens=md.seq_lens[:num_reqs],
+                    cu_seqlens_q=self.cu_seqlens_q[: num_reqs + 1],
+                    max_query_len=self.block,
+                    softmax_scale=self.head_dim**-0.5,
+                    window=self.window,
+                    num_splits=num_splits,
+                    draft=True,
+                )
+            else:
+                key_cache, value_cache = self._split_kv()
+                block_decode_attention(
+                    q[:num_tokens].view(num_tokens, self.num_heads, self.head_dim),
+                    key_cache,
+                    value_cache,
+                    out[:num_tokens],
+                    block_table=md.block_table[:num_reqs],
+                    cache_seqlens=md.seq_lens[:num_reqs],
+                    cu_seqlens_q=self.cu_seqlens_q[: num_reqs + 1],
+                    block=self.block,
+                    window=self.window,
+                    num_splits=num_splits,
+                )
         o_fp8 = getattr(self, "_o_fp8", None)
         if o_fp8 is not None:
             return fp8_linear(out, o_fp8[0], o_fp8[1])
