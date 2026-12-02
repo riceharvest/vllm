@@ -3,6 +3,7 @@
 """Looped Inkling2 checkpoints (`loop_config`) for Intel XPU."""
 
 from collections.abc import Sequence
+import os
 
 import torch
 from torch import nn
@@ -244,7 +245,11 @@ class Inkling2LoopModel(Inkling2Model):
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         num_tokens, hidden = inputs_embeds.shape
         core = self.loop_core
-        num_passes = self.config.num_loop_passes
+        full_passes = self.config.num_loop_passes
+        env_passes = int(os.environ.get("VLLM_INKLING2_LOOP_PASSES", "0"))
+        num_passes = (
+            max(1, min(full_passes, env_passes)) if env_passes > 0 else full_passes
+        )
         stack = inputs_embeds.new_empty(
             (self._max_loop_blocks() + 1, num_tokens, hidden)
         )
@@ -253,6 +258,18 @@ class Inkling2LoopModel(Inkling2Model):
         visits = [(i, 0) for i in range(core.start)]
         visits += [(i, p) for p in range(num_passes) for i in core]
         visits += [(i, 0) for i in range(core.stop, len(self.layers))]
+        if num_passes < full_passes and self.aux_hidden_state_layers:
+            full_len = (
+                core.start + full_passes * len(core) + (len(self.layers) - core.stop)
+            )
+            aux_targets = [
+                int(round(v * (len(visits) - 1) / max(1, full_len - 1)))
+                if v >= core.start
+                else v
+                for v in self.aux_hidden_state_layers
+            ]
+        else:
+            aux_targets = list(self.aux_hidden_state_layers)
         aux_hidden_states = []
         next_norm: nn.Module | None
         num_blocks = 0
@@ -279,8 +296,11 @@ class Inkling2LoopModel(Inkling2Model):
                         True,
                     )
                 inputs = prelude_dests
-            if visit in self.aux_hidden_state_layers:
-                aux_hidden_states.append(stack[num_blocks].clone())
+            for target_v in aux_targets:
+                if visit == target_v and len(aux_hidden_states) < len(
+                    self.aux_hidden_state_layers
+                ):
+                    aux_hidden_states.append(stack[num_blocks].clone())
             if visit + 1 == len(visits):
                 next_query, next_norm = self.attn_res.output_query, self.norm
             else:

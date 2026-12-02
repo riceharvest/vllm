@@ -3,6 +3,7 @@
 """Inkling2 mixture-of-experts layer for Intel XPU (NVFP4 or MXFP8 routed experts)."""
 
 from collections.abc import Callable, Sequence
+import os
 from typing import Literal
 
 import torch
@@ -269,6 +270,12 @@ class Inkling2MoE(nn.Module):
         assert config.n_shared_experts == 0
         self.gate = Inkling2Gate(config)
         self.experts = Inkling2Experts(config, quant_format)
+        env_topk = int(os.environ.get("VLLM_INKLING2_MOE_TOPK", "0"))
+        self.eff_topk = (
+            max(1, min(self.gate.topk, env_topk))
+            if env_topk > 0
+            else self.gate.topk
+        )
         self.routing_captures = nn.ModuleList(
             Inkling2RoutingCapture(visit) for visit in visit_ids
         )
@@ -315,6 +322,14 @@ class Inkling2MoE(nn.Module):
                 experts.expert_hi,
                 is_padding,
             )
+            if self.eff_topk < gate.topk:
+                w2d = weights.view(x.shape[0], gate.topk)
+                top_w, top_idx = torch.topk(w2d, self.eff_topk, dim=-1)
+                renorm = w2d.sum(dim=-1, keepdim=True) / top_w.sum(
+                    dim=-1, keepdim=True
+                ).clamp(min=1e-6)
+                ids = ids.gather(1, top_idx).contiguous()
+                weights = (top_w * renorm).reshape(-1).contiguous()
             if experts.nvfp4:
                 if x.shape[0] == 1:
                     act = _xe2.nvfp4_w13_swiglu(
@@ -417,4 +432,17 @@ class Inkling2MoE(nn.Module):
             experts.expert_bounds,
             is_padding,
         )
-        return experts(x, ids, weights, reduce=reduce)
+        if self.eff_topk < gate.topk:
+            w2d = weights.view(x.shape[0], gate.topk)
+            top_w, top_idx = torch.topk(w2d, self.eff_topk, dim=-1)
+            renorm = w2d.sum(dim=-1, keepdim=True) / top_w.sum(
+                dim=-1, keepdim=True
+            ).clamp(min=1e-6)
+            ids = ids.gather(1, top_idx).contiguous()
+            weights = (top_w * renorm).reshape(-1).contiguous()
+        prev_topk = experts.topk
+        experts.topk = self.eff_topk
+        try:
+            return experts(x, ids, weights, reduce=reduce)
+        finally:
+            experts.topk = prev_topk

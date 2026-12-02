@@ -16,7 +16,10 @@ import torch
 from torch import nn
 
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -44,6 +47,7 @@ from .attention import Inkling2Attention
 from .moe import Inkling2MoE, QuantFormat
 from .ops.attention import compute_log_scaling_tau
 from .ops.attn_res import attn_res
+from .ops.fp8_dense import fp8_dense_enabled, fp8_linear, quantize_fp8_w8a16
 from .ops.norm import rms_norm
 from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv, InklingConvState
 from .vision import Inkling2VisionEncoder
@@ -406,7 +410,21 @@ class Inkling2ForConditionalGeneration(
             inputs_embeds = self.model.embed_input_ids(input_ids)
         return self.model(positions, inputs_embeds)
 
+    def process_weights_after_loading(self) -> None:
+        self._lm_head_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+        if fp8_dense_enabled() and self.lm_head.weight.dtype == torch.bfloat16:
+            self._lm_head_fp8 = quantize_fp8_w8a16(self.lm_head.weight.data)
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        lm_fp8 = getattr(self, "_lm_head_fp8", None)
+        if lm_fp8 is not None:
+            logits = fp8_linear(hidden_states, lm_fp8[0], lm_fp8[1])
+            logits = tensor_model_parallel_all_gather(logits)
+            logits = logits[..., : self.text_config.vocab_size]
+            soft_cap = self.text_config.final_logit_softcapping
+            if soft_cap is not None and soft_cap > 0:
+                logits = torch.tanh(logits / soft_cap) * soft_cap
+            return logits
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

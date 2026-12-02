@@ -43,6 +43,7 @@ from .ops.dspark import (
     rope_,
     silu_and_mul,
 )
+from .ops.fp8_dense import fp8_dense_enabled, fp8_linear, quantize_fp8_w8a16
 from .ops.norm import rms_norm
 
 
@@ -153,7 +154,12 @@ class Inkling2DraftSelfAttention(nn.Module):
     def forward(
         self, positions: torch.Tensor, x: torch.Tensor, cos_sin_cache: torch.Tensor
     ) -> torch.Tensor:
-        qkv = nn.functional.linear(x, self.qkv_proj.weight)
+        qkv_fp8 = getattr(self, "_qkv_fp8", None)
+        qkv = (
+            fp8_linear(x, qkv_fp8[0], qkv_fp8[1])
+            if qkv_fp8 is not None
+            else nn.functional.linear(x, self.qkv_proj.weight)
+        )
         qk_norm_rope_(
             qkv,
             positions,
@@ -199,6 +205,9 @@ class Inkling2DraftSelfAttention(nn.Module):
                 window=self.window,
                 num_splits=num_splits,
             )
+        o_fp8 = getattr(self, "_o_fp8", None)
+        if o_fp8 is not None:
+            return fp8_linear(out, o_fp8[0], o_fp8[1])
         return nn.functional.linear(out, self.o_proj.weight)
 
     def store_context_kv(
@@ -208,9 +217,13 @@ class Inkling2DraftSelfAttention(nn.Module):
         cos_sin_cache: torch.Tensor,
         slot_mapping: torch.Tensor | None,
     ) -> None:
-        k, v = nn.functional.linear(context, self.kv_proj_ctx.weight).split(
-            [self.kv_size, self.kv_size], -1
+        kv_ctx_fp8 = getattr(self, "_kv_ctx_fp8", None)
+        kv = (
+            fp8_linear(context, kv_ctx_fp8[0], kv_ctx_fp8[1])
+            if kv_ctx_fp8 is not None
+            else nn.functional.linear(context, self.kv_proj_ctx.weight)
         )
+        k, v = kv.split([self.kv_size, self.kv_size], -1)
         k = self.k_norm_ctx(k.reshape(-1, self.head_dim))
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         rope_(k, positions, cos_sin_cache)
@@ -237,8 +250,19 @@ class Inkling2DraftMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = silu_and_mul(nn.functional.linear(x, self.gate_up_proj.weight))
-        return nn.functional.linear(x, self.down_proj.weight)
+        gu_fp8 = getattr(self, "_gate_up_fp8", None)
+        dn_fp8 = getattr(self, "_down_fp8", None)
+        gu = (
+            fp8_linear(x, gu_fp8[0], gu_fp8[1])
+            if gu_fp8 is not None
+            else nn.functional.linear(x, self.gate_up_proj.weight)
+        )
+        x = silu_and_mul(gu)
+        return (
+            fp8_linear(x, dn_fp8[0], dn_fp8[1])
+            if dn_fp8 is not None
+            else nn.functional.linear(x, self.down_proj.weight)
+        )
 
 
 class Inkling2DraftLayer(nn.Module):
@@ -436,6 +460,27 @@ class Inkling2DSparkModel(nn.Module):
         self.model.fuse_alpha.copy_(
             torch.softmax(self.model.fuse_weight.float(), dim=-1)
         )
+        self._lm_head_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+        if fp8_dense_enabled():
+            if self.lm_head.weight.dtype == torch.bfloat16:
+                self._lm_head_fp8 = quantize_fp8_w8a16(self.lm_head.weight.data)
+            for layer in self.model.layers:
+                attn = layer.self_attn
+                mlp = layer.mlp
+                if attn.qkv_proj.weight.dtype == torch.bfloat16:
+                    dev = attn.qkv_proj.weight.device
+                    attn._qkv_fp8 = quantize_fp8_w8a16(attn.qkv_proj.weight.data)
+                    attn._kv_ctx_fp8 = quantize_fp8_w8a16(attn.kv_proj_ctx.weight.data)
+                    attn._o_fp8 = quantize_fp8_w8a16(attn.o_proj.weight.data)
+                    attn.qkv_proj.weight.data = torch.empty(0, dtype=torch.bfloat16, device=dev)
+                    attn.kv_proj_ctx.weight.data = torch.empty(0, dtype=torch.bfloat16, device=dev)
+                    attn.o_proj.weight.data = torch.empty(0, dtype=torch.bfloat16, device=dev)
+                if mlp.gate_up_proj.weight.dtype == torch.bfloat16:
+                    dev = mlp.gate_up_proj.weight.device
+                    mlp._gate_up_fp8 = quantize_fp8_w8a16(mlp.gate_up_proj.weight.data)
+                    mlp._down_fp8 = quantize_fp8_w8a16(mlp.down_proj.weight.data)
+                    mlp.gate_up_proj.weight.data = torch.empty(0, dtype=torch.bfloat16, device=dev)
+                    mlp.down_proj.weight.data = torch.empty(0, dtype=torch.bfloat16, device=dev)
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.attn.layer_name for layer in self.model.layers]
@@ -471,6 +516,9 @@ class Inkling2DSparkModel(nn.Module):
 
     def compute_base_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert self.lm_head is not None
+        lm_fp8 = getattr(self, "_lm_head_fp8", None)
+        if lm_fp8 is not None:
+            return fp8_linear(hidden_states, lm_fp8[0], lm_fp8[1])
         return nn.functional.linear(hidden_states, self.lm_head.weight)
 
     def markov_step(

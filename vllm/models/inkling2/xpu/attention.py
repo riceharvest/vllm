@@ -53,6 +53,7 @@ from .ops.attention import (
     rel_attention,
     rel_decode_attention,
 )
+from .ops.fp8_dense import fp8_dense_enabled, fp8_linear, quantize_fp8_w8a16
 from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import (
     K_STREAM,
@@ -284,6 +285,19 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
 
     def process_weights_after_loading(self) -> None:
         self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
+        self._qkvr_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._wo_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+        if fp8_dense_enabled():
+            if self.qkvr.weight.dtype == torch.bfloat16:
+                self._qkvr_fp8 = quantize_fp8_w8a16(self.qkvr.weight.data)
+                self.qkvr.weight.data = torch.empty(
+                    0, dtype=torch.bfloat16, device=self.qkvr.weight.device
+                )
+            if self.wo_ud.weight.dtype == torch.bfloat16:
+                self._wo_fp8 = quantize_fp8_w8a16(self.wo_ud.weight.data)
+                self.wo_ud.weight.data = torch.empty(
+                    0, dtype=torch.bfloat16, device=self.wo_ud.weight.device
+                )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend
@@ -305,6 +319,21 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def _project(
         self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
     ) -> list[torch.Tensor]:
+        fp8_pair = getattr(self, "_qkvr_fp8", None)
+        if fp8_pair is not None:
+            w_fp8, sc = fp8_pair
+            if x_k is x_q and x_v is x_q:
+                projected = fp8_linear(x_q, w_fp8, sc)
+                return list(projected.split(self.split_sizes, dim=-1)[:6])
+            q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
+            k_end = q_side + kv_size
+            q_end = sum(self.q_side_splits)
+            projected = fp8_linear(x_q, w_fp8[:q_end], sc[:q_end])
+            k = fp8_linear(x_k, w_fp8[q_side:k_end], sc[q_side:k_end])
+            v = fp8_linear(
+                x_v, w_fp8[k_end : k_end + kv_size], sc[k_end : k_end + kv_size]
+            )
+            return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
         weight = self.qkvr.weight
         use_gemv = _xe2 is not None and x_q.shape[0] <= 2 and weight.shape[1] % 64 == 0
         if x_k is x_q and x_v is x_q:
@@ -373,6 +402,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             output,
             pass_idx,
         )
+        wo_fp8 = getattr(self, "_wo_fp8", None)
+        if wo_fp8 is not None:
+            res = fp8_linear(output, wo_fp8[0], wo_fp8[1])
+            if out is not None:
+                out.copy_(res)
+                return out
+            return res
         if out is not None:
             return torch.mm(output, self.wo_ud.weight.t(), out=out)
         if _xe2 is not None and output.shape[0] <= 2 and self.wo_ud.weight.shape[1] % 64 == 0:
