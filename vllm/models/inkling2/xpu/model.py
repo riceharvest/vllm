@@ -335,6 +335,7 @@ class Inkling2ForConditionalGeneration(
             raise ValueError("Inkling2 does not support prompt embeddings")
         self.config = config
         self.text_config = text_config = config.text_config
+        self._has_speculator = vllm_config.speculative_config is not None
         self.visual = (
             Inkling2VisionEncoder(config.vision_config, text_config.hidden_size)
             if config.vision_config is not None
@@ -414,6 +415,10 @@ class Inkling2ForConditionalGeneration(
         self._lm_head_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
         if fp8_dense_enabled() and self.lm_head.weight.dtype == torch.bfloat16:
             self._lm_head_fp8 = quantize_fp8_w8a16(self.lm_head.weight.data)
+            if not getattr(self, "_has_speculator", False):
+                self.lm_head.weight.data = torch.empty(
+                    0, dtype=torch.bfloat16, device=self.lm_head.weight.device
+                )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         lm_fp8 = getattr(self, "_lm_head_fp8", None)

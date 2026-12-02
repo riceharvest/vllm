@@ -52,6 +52,7 @@ from .ops.attention import (
     plan_decode_attention,
     rel_attention,
     rel_decode_attention,
+    warmup_decode_kernels,
 )
 from .ops.fp8_dense import fp8_dense_enabled, fp8_linear, quantize_fp8_w8a16
 from .ops.sconv import attention_prologue, shift_rel_proj
@@ -298,6 +299,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 self.wo_ud.weight.data = torch.empty(
                     0, dtype=torch.bfloat16, device=self.wo_ud.weight.device
                 )
+        warmup_decode_kernels(self.q_scale.device, self.num_heads, self.head_dim)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend

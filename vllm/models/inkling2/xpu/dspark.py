@@ -446,6 +446,7 @@ class Inkling2DSparkModel(nn.Module):
     def attach_target(self, target_model: nn.Module) -> None:
         assert self.lm_head is not None and self.lm_head.weight.dtype == torch.bfloat16
         self.model.embed_norm = target_model.model.embed_norm
+        self._target_lm_head_fp8 = getattr(target_model, "_lm_head_fp8", None)
         head = self.model.markov_head
         head.rnn_bias = torch.empty_like(head.rnn_proj.bias, dtype=torch.float32)
         self.refresh_derived_weights()
@@ -455,19 +456,27 @@ class Inkling2DSparkModel(nn.Module):
         assert self.lm_head is not None
         head = self.model.markov_head
         assert head.rnn_bias is not None
-        head.fold(self.lm_head.weight)
+        if self.lm_head.weight.numel() > 0:
+            head.fold(self.lm_head.weight)
         head.rnn_bias.copy_(head.rnn_proj.bias)
         self.model.fuse_alpha.copy_(
             torch.softmax(self.model.fuse_weight.float(), dim=-1)
         )
         self._lm_head_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
         if fp8_dense_enabled():
-            if self.lm_head.weight.dtype == torch.bfloat16:
+            shared = getattr(self, "_target_lm_head_fp8", None)
+            if shared is not None:
+                self._lm_head_fp8 = shared
+            elif self.lm_head.weight.numel() > 0:
                 self._lm_head_fp8 = quantize_fp8_w8a16(self.lm_head.weight.data)
+            if self.lm_head.weight.numel() > 0:
+                self.lm_head.weight.data = torch.empty(
+                    0, dtype=torch.bfloat16, device=self.lm_head.weight.device
+                )
             for layer in self.model.layers:
                 attn = layer.self_attn
                 mlp = layer.mlp
-                if attn.qkv_proj.weight.dtype == torch.bfloat16:
+                if attn.qkv_proj.weight.numel() > 0 and attn.qkv_proj.weight.dtype == torch.bfloat16:
                     dev = attn.qkv_proj.weight.device
                     attn._qkv_fp8 = quantize_fp8_w8a16(attn.qkv_proj.weight.data)
                     attn._kv_ctx_fp8 = quantize_fp8_w8a16(attn.kv_proj_ctx.weight.data)
@@ -475,7 +484,7 @@ class Inkling2DSparkModel(nn.Module):
                     attn.qkv_proj.weight.data = torch.empty(0, dtype=torch.bfloat16, device=dev)
                     attn.kv_proj_ctx.weight.data = torch.empty(0, dtype=torch.bfloat16, device=dev)
                     attn.o_proj.weight.data = torch.empty(0, dtype=torch.bfloat16, device=dev)
-                if mlp.gate_up_proj.weight.dtype == torch.bfloat16:
+                if mlp.gate_up_proj.weight.numel() > 0 and mlp.gate_up_proj.weight.dtype == torch.bfloat16:
                     dev = mlp.gate_up_proj.weight.device
                     mlp._gate_up_fp8 = quantize_fp8_w8a16(mlp.gate_up_proj.weight.data)
                     mlp._down_fp8 = quantize_fp8_w8a16(mlp.down_proj.weight.data)

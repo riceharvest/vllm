@@ -549,6 +549,58 @@ def _decode_attention(
     )
 
 
+_WARMED_DECODE_KEYS: set[tuple[int, int]] = set()
+
+
+@torch.no_grad()
+def warmup_decode_kernels(
+    device: torch.device, num_heads: int, head_dim: int
+) -> None:
+    """Pre-compile Triton decode combine & seq-metadata kernels at startup."""
+    key = (num_heads, head_dim)
+    if key in _WARMED_DECODE_KEYS:
+        return
+    _WARMED_DECODE_KEYS.add(key)
+    from .sconv import sconv_seq_metadata
+
+    qsl = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    seq_idx = torch.empty(8, dtype=torch.int32, device=device)
+    q_start = torch.empty(8, dtype=torch.int32, device=device)
+    sconv_seq_metadata(qsl, 1, 1, seq_idx, q_start, 8)
+
+    width = num_heads * head_dim
+    gate = torch.zeros((1, width), dtype=torch.bfloat16, device=device)
+    sinks = torch.zeros((1, num_heads), dtype=torch.bfloat16, device=device)
+    out = torch.empty((1, width), dtype=torch.bfloat16, device=device)
+    for num_splits in (2, 4, 8, 16):
+        o_part = torch.zeros(
+            (num_splits, 1, num_heads, head_dim), dtype=torch.float32, device=device
+        )
+        lse_part = torch.zeros(
+            (num_splits, 1, num_heads), dtype=torch.float32, device=device
+        )
+        for block_d, num_warps in ((32, 4), (head_dim, 1)):
+            for gated in (True, False):
+                _rel_decode_combine_kernel[(1, num_heads, head_dim // block_d)](
+                    o_part,
+                    lse_part,
+                    gate,
+                    sinks,
+                    out,
+                    1,
+                    1,
+                    gate.stride(0),
+                    sinks.stride(0),
+                    H=num_heads,
+                    D=head_dim,
+                    NUM_SPLITS=num_splits,
+                    BLOCK_S=triton.next_power_of_2(num_splits),
+                    BLOCK_D=block_d,
+                    GATED=gated,
+                    num_warps=num_warps,
+                )
+
+
 def rel_decode_attention(
     q: torch.Tensor,
     key_cache: torch.Tensor,
