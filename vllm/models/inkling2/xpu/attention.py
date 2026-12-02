@@ -11,6 +11,8 @@ import numpy as np
 import torch
 from torch import nn
 
+import vllm.envs as envs
+
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -113,6 +115,14 @@ class Inkling2AttentionBackend(FlashAttentionBackend):
     def get_builder_cls() -> type[FlashAttentionMetadataBuilder]:
         return Inkling2AttentionMetadataBuilder
 
+    @classmethod
+    def supported_kv_cache_layouts(cls):
+        if envs.VLLM_INKLING2_MANIFOLD_KV:
+            from vllm.v1.attention.backend import KVCacheLayout
+
+            return (KVCacheLayout.LBNHC,)
+        return super().supported_kv_cache_layouts()
+
 
 def _kv_cache_layer_config(
     vllm_config: VllmConfig,
@@ -120,14 +130,26 @@ def _kv_cache_layer_config(
     head_dim: int,
     sliding_window: int | None,
 ) -> KVCacheLayerConfig:
-    spec = AttentionSpec(
-        block_size=vllm_config.cache_config.block_size,
-        num_kv_heads=num_kv_heads,
-        head_size=head_dim,
-        dtype=kv_cache_dtype_str_to_dtype(
-            vllm_config.cache_config.cache_dtype, vllm_config.model_config
-        ),
-    )
+    manifold_preset = envs.VLLM_INKLING2_MANIFOLD_KV
+    if manifold_preset:
+        from vllm.v1.attention.ops.manifold.format import slot_size
+
+        spec = AttentionSpec(
+            block_size=vllm_config.cache_config.block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_dim,
+            dtype=torch.uint8,
+            state_content_bytes=slot_size(head_dim, manifold_preset),
+        )
+    else:
+        spec = AttentionSpec(
+            block_size=vllm_config.cache_config.block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_dim,
+            dtype=kv_cache_dtype_str_to_dtype(
+                vllm_config.cache_config.cache_dtype, vllm_config.model_config
+            ),
+        )
     if sliding_window is not None:
         return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
     return FullAttentionManager.layer_config(spec)
@@ -278,6 +300,20 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         supported: tuple[str, ...] = ("auto", "bfloat16")
         if cache_dtype not in supported:
             raise ValueError(f"Inkling2 XPU KV cache dtype must be one of {supported}")
+        self.block_size = vllm_config.cache_config.block_size
+        self._manifold_preset = None
+        self._manifold_slot_size = 0
+        self._manifold_H: torch.Tensor | None = None
+        if envs.VLLM_INKLING2_MANIFOLD_KV:
+            from vllm.v1.attention.ops.manifold.format import (
+                get_manifold_preset,
+                slot_size,
+            )
+
+            self._manifold_preset = get_manifold_preset(envs.VLLM_INKLING2_MANIFOLD_KV)
+            self._manifold_slot_size = slot_size(
+                self.head_dim, self._manifold_preset
+            )
         self.kv_cache = torch.tensor([])
         forward_context = vllm_config.compilation_config.static_forward_context
         if prefix in forward_context:
@@ -356,6 +392,17 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             k = nn.functional.linear(x_k, weight[q_side:k_end])
             v = nn.functional.linear(x_v, weight[k_end : k_end + kv_size])
         return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
+
+    def _packed_kv(self, kv_cache: torch.Tensor) -> torch.Tensor:
+        kv_u8 = kv_cache.view(torch.uint8)
+        if kv_u8.ndim == 4 and kv_u8.shape[3] >= self._manifold_slot_size:
+            if kv_u8.shape[2] == self.num_kv_heads:
+                return kv_u8
+            if kv_u8.shape[1] == self.num_kv_heads:
+                return kv_u8.transpose(1, 2)
+        nb = kv_u8.shape[0]
+        page = kv_u8.numel() // (nb * self.num_kv_heads * self._manifold_slot_size)
+        return kv_u8.view(nb, page, self.num_kv_heads, self._manifold_slot_size)
 
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
@@ -453,37 +500,153 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if md is not None:
             conv_md = conv_metadata(conv_state)
             assert conv_md is not None
-            key_cache, value_cache = self._split_kv_cache(kv_cache)
-            attention_prologue(
-                q,
-                r.view(num_tokens, self.num_heads, self.d_rel),
-                k,
-                v,
-                self.q_scale,
-                self.r_scale,
-                tau,
-                self.rel_proj_shifted,
-                self.k_sconv.conv_weight,
-                self.v_sconv.conv_weight,
-                k_dynamic,
-                v_dynamic,
-                conv_state.kv_cache,
-                positions,
-                conv_md.block_table,
-                conv_md.seq_idx,
-                conv_md.slot_mapping,
-                conv_md.query_start,
-                key_cache,
-                value_cache,
-                md.slot_mapping,
-                clipped_q,
-                rel_logits,
-                md.query_start_loc,
-                md.seq_lens,
-                clip_threshold=self.qk_clip,
-                rel_threshold=self.rel_clip,
-                norm_eps=self.eps,
-            )
+            if self._manifold_preset is not None:
+                from vllm.v1.attention.ops.manifold.format import build_rht_matrix
+                from vllm.v1.attention.ops.manifold.triton_store import manifold_store
+
+                if self._manifold_H is None or self._manifold_H.device != q.device:
+                    self._manifold_H = build_rht_matrix(self.head_dim, q.device)
+                kv_packed = self._packed_kv(kv_cache)
+                k_tmp = q.new_empty((1, num_tokens, self.num_kv_heads, self.head_dim))
+                v_tmp = q.new_empty((1, num_tokens, self.num_kv_heads, self.head_dim))
+                tmp_slots = torch.where(
+                    md.slot_mapping >= 0,
+                    torch.arange(
+                        num_tokens, device=q.device, dtype=md.slot_mapping.dtype
+                    ),
+                    -1,
+                )
+                attention_prologue(
+                    q,
+                    r.view(num_tokens, self.num_heads, self.d_rel),
+                    k,
+                    v,
+                    self.q_scale,
+                    self.r_scale,
+                    tau,
+                    self.rel_proj_shifted,
+                    self.k_sconv.conv_weight,
+                    self.v_sconv.conv_weight,
+                    k_dynamic,
+                    v_dynamic,
+                    conv_state.kv_cache,
+                    positions,
+                    conv_md.block_table,
+                    conv_md.seq_idx,
+                    conv_md.slot_mapping,
+                    conv_md.query_start,
+                    k_tmp,
+                    v_tmp,
+                    tmp_slots,
+                    clipped_q,
+                    rel_logits,
+                    md.query_start_loc,
+                    md.seq_lens,
+                    clip_threshold=self.qk_clip,
+                    rel_threshold=self.rel_clip,
+                    norm_eps=self.eps,
+                )
+                manifold_store(
+                    k_tmp[0],
+                    v_tmp[0],
+                    kv_packed,
+                    md.slot_mapping,
+                    self._manifold_H,
+                    self._manifold_preset,
+                )
+            else:
+                key_cache, value_cache = self._split_kv_cache(kv_cache)
+                attention_prologue(
+                    q,
+                    r.view(num_tokens, self.num_heads, self.d_rel),
+                    k,
+                    v,
+                    self.q_scale,
+                    self.r_scale,
+                    tau,
+                    self.rel_proj_shifted,
+                    self.k_sconv.conv_weight,
+                    self.v_sconv.conv_weight,
+                    k_dynamic,
+                    v_dynamic,
+                    conv_state.kv_cache,
+                    positions,
+                    conv_md.block_table,
+                    conv_md.seq_idx,
+                    conv_md.slot_mapping,
+                    conv_md.query_start,
+                    key_cache,
+                    value_cache,
+                    md.slot_mapping,
+                    clipped_q,
+                    rel_logits,
+                    md.query_start_loc,
+                    md.seq_lens,
+                    clip_threshold=self.qk_clip,
+                    rel_threshold=self.rel_clip,
+                    norm_eps=self.eps,
+                )
+        if self._manifold_preset is not None:
+            if md is None:
+                output.zero_()
+                return
+            from .ops.manifold_rel_attn import manifold_rel_attention
+
+            assert self._manifold_H is not None
+            kv_packed = self._packed_kv(kv_cache)
+            window = self.sliding_window if self.is_local else 0
+            if decode_splits:
+                mixed = num_decodes < md.seq_lens.shape[0]
+                d_tokens = md.num_decode_tokens if mixed else md.num_actual_tokens
+                d_max_q = md.max_query_len
+                if mixed:
+                    d_max_q = min(
+                        self.max_decode_query_len, d_tokens - num_decodes + 1
+                    )
+                manifold_rel_attention(
+                    clipped_q[:num_decode_tokens],
+                    kv_packed,
+                    rel_logits,
+                    gate[:num_decode_tokens],
+                    sinks[:num_decode_tokens],
+                    output[:num_decode_tokens],
+                    H_mat=self._manifold_H,
+                    preset=self._manifold_preset,
+                    block_table=md.block_table[:num_decodes],
+                    cache_seqlens=md.seq_lens[:num_decodes],
+                    cu_seqlens_q=md.query_start_loc[: num_decodes + 1],
+                    max_query_len=d_max_q,
+                    softmax_scale=self.scaling,
+                    window=window,
+                    num_splits=decode_splits,
+                    num_actual_tokens=d_tokens,
+                )
+            if num_decode_tokens < num_tokens:
+                nt = md.num_actual_tokens - num_decode_tokens
+                cu_q = md.query_start_loc[num_decodes:]
+                if num_decodes:
+                    cu_q = cu_q - num_decode_tokens
+                manifold_rel_attention(
+                    clipped_q[num_decode_tokens : num_decode_tokens + nt],
+                    kv_packed,
+                    rel_logits[num_decode_tokens:],
+                    gate[num_decode_tokens : num_decode_tokens + nt],
+                    sinks[num_decode_tokens : num_decode_tokens + nt],
+                    output[num_decode_tokens : num_decode_tokens + nt],
+                    H_mat=self._manifold_H,
+                    preset=self._manifold_preset,
+                    block_table=md.block_table[num_decodes:],
+                    cache_seqlens=md.seq_lens[num_decodes:],
+                    cu_seqlens_q=cu_q,
+                    max_query_len=md.max_query_len,
+                    softmax_scale=self.scaling,
+                    window=window,
+                    num_splits=1,
+                    num_actual_tokens=nt,
+                )
+                if num_decode_tokens + nt < num_tokens:
+                    output[num_decode_tokens + nt :].zero_()
+            return
         if decode_splits:
             assert md is not None
             self._decode_attention(

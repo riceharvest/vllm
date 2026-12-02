@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     VLLM_INKLING2_FP8_DENSE: bool = False
     VLLM_INKLING2_LOOP_PASSES: int = 0
     VLLM_INKLING2_MOE_TOPK: int = 0
+    VLLM_INKLING2_MANIFOLD_KV: str = ""
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
@@ -1758,6 +1759,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_INKLING2_LOOP_PASSES", "0")
     ),
     "VLLM_INKLING2_MOE_TOPK": lambda: int(os.getenv("VLLM_INKLING2_MOE_TOPK", "0")),
+    "VLLM_INKLING2_MANIFOLD_KV": lambda: os.getenv("VLLM_INKLING2_MANIFOLD_KV", ""),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(
