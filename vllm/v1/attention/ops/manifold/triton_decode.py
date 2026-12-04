@@ -595,8 +595,9 @@ def _launch_splitk(
 
     m_act = q_len * num_kv_groups
     m_pad = max(16, 1 << (m_act - 1).bit_length())
-    tile_t = 64 if (block_size % 64 == 0) else 16
-    n_warps = 8 if is_xpu else 4
+    # Keep TILE_T=16 and num_warps=4 to fit kv0/kv1 inside Xe2 GRF registers with zero spill
+    tile_t = 16
+    n_warps = 4
 
     mid_o = torch.zeros((B, q_len, Hq, ns, D), device=q_rot.device, dtype=torch.float32)
     mid_lse = torch.full((B, q_len, Hq, ns), float("-inf"), device=q_rot.device, dtype=torch.float32)
