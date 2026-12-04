@@ -5,7 +5,7 @@
 Key design:
   - Rotation-invariant attention: <Q, K> = <Q @ R, K @ R> and sum_t p_t V_t = (sum_t p_t V_rot,t) @ R^T.
   - **Unified decode (`Q_LEN = 1`) & speculative verify (`Q_LEN = 2..16`, MTP / DSpark / DFlash)**:
-    folds `M = Q_LEN * NUM_KV_GROUPS` into `M_PAD = max(16, next_pow2(M))` so `tl.dot` always lowers
+    folds `M = Q_LEN * NUM_KV_GROUPS` into `BLOCK_M = max(16, next_pow2(M))` so `tl.dot` always lowers
     to hardware XMX DPAS / TensorCore instructions, loading each KV tile ONCE across all `Q_LEN * G` rows.
   - **4+1 sign-magnitude bit-sliced 5-bit kernel**: 2 coalesced loads (`mag4` + `sgn1`), 16-entry positive
     LUT + sign flip, and only 2 `tl.dot` calls per tile (matching 4b4b speed at 5-bit FP8-beating quality).
@@ -78,23 +78,26 @@ if HAVE_TRITON:
         VSC_OFF: tl.constexpr,
         NUM_KV_GROUPS: tl.constexpr,
         Q_LEN: tl.constexpr,
-        M_PAD: tl.constexpr,
+        NUM_M_TILES: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         NUM_SPLITS: tl.constexpr,
         SLIDING_WINDOW: tl.constexpr,
         TILE_T: tl.constexpr,
     ):
-        """Unified (B, Hk, NUM_SPLITS) 2-bit XMX/TensorCore FlashDecoding + Speculative Verify."""
-        pid_b = tl.program_id(0)
+        """Unified (B*NUM_M_TILES, Hk, NUM_SPLITS) 2-bit XMX/TensorCore FlashDecoding + Speculative Verify."""
+        pid_bm = tl.program_id(0)
+        pid_b = pid_bm // NUM_M_TILES
+        pid_m = pid_bm - pid_b * NUM_M_TILES
         pid_kv = tl.program_id(1)
         pid_s = tl.program_id(2)
 
         M_ACT: tl.constexpr = Q_LEN * NUM_KV_GROUPS
-        offs_m = tl.arange(0, M_PAD)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         m_valid = offs_m < M_ACT
-        q_step = offs_m // NUM_KV_GROUPS
-        offs_g = offs_m - q_step * NUM_KV_GROUPS
+        q_step = tl.minimum(offs_m // NUM_KV_GROUPS, Q_LEN - 1)
+        offs_g = tl.minimum(offs_m - (offs_m // NUM_KV_GROUPS) * NUM_KV_GROUPS, NUM_KV_GROUPS - 1)
         q_heads = pid_kv * NUM_KV_GROUPS + offs_g
 
         seq_len = tl.load(seq_lens_ptr + pid_b)
@@ -133,12 +136,12 @@ if HAVE_TRITON:
         v_c2 = tl.load(cb_v_ptr + 2).to(tl.float16)
         v_c3 = tl.load(cb_v_ptr + 3).to(tl.float16)
 
-        m_i = tl.full((M_PAD,), -float("inf"), dtype=tl.float32)
-        l_i = tl.zeros((M_PAD,), dtype=tl.float32)
-        acc0 = tl.zeros((M_PAD, PACK_D), dtype=tl.float32)
-        acc1 = tl.zeros((M_PAD, PACK_D), dtype=tl.float32)
-        acc2 = tl.zeros((M_PAD, PACK_D), dtype=tl.float32)
-        acc3 = tl.zeros((M_PAD, PACK_D), dtype=tl.float32)
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc0 = tl.zeros((BLOCK_M, PACK_D), dtype=tl.float32)
+        acc1 = tl.zeros((BLOCK_M, PACK_D), dtype=tl.float32)
+        acc2 = tl.zeros((BLOCK_M, PACK_D), dtype=tl.float32)
+        acc3 = tl.zeros((BLOCK_M, PACK_D), dtype=tl.float32)
 
         for tile_idx in range(tile_lo, tile_hi):
             pos0 = tile_idx * TILE_T
@@ -174,7 +177,7 @@ if HAVE_TRITON:
                 other=tl.zeros((TILE_T,), dtype=tl.float16),
             ).to(tl.float32)
 
-            dot_z = tl.zeros((M_PAD, TILE_T), dtype=tl.float32)
+            dot_z = tl.zeros((BLOCK_M, TILE_T), dtype=tl.float32)
             dot_z = tl.dot(q0, tl.trans(kv0), dot_z)
             dot_z = tl.dot(q1, tl.trans(kv1), dot_z)
             dot_z = tl.dot(q2, tl.trans(kv2), dot_z)
@@ -262,23 +265,26 @@ if HAVE_TRITON:
         VSC_OFF: tl.constexpr,
         NUM_KV_GROUPS: tl.constexpr,
         Q_LEN: tl.constexpr,
-        M_PAD: tl.constexpr,
+        NUM_M_TILES: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         NUM_SPLITS: tl.constexpr,
         SLIDING_WINDOW: tl.constexpr,
         TILE_T: tl.constexpr,
     ):
-        """Unified (B, Hk, NUM_SPLITS) 4-bit XMX/TensorCore FlashDecoding + Speculative Verify."""
-        pid_b = tl.program_id(0)
+        """Unified (B*NUM_M_TILES, Hk, NUM_SPLITS) 4-bit XMX/TensorCore FlashDecoding + Speculative Verify."""
+        pid_bm = tl.program_id(0)
+        pid_b = pid_bm // NUM_M_TILES
+        pid_m = pid_bm - pid_b * NUM_M_TILES
         pid_kv = tl.program_id(1)
         pid_s = tl.program_id(2)
 
         M_ACT: tl.constexpr = Q_LEN * NUM_KV_GROUPS
-        offs_m = tl.arange(0, M_PAD)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         m_valid = offs_m < M_ACT
-        q_step = offs_m // NUM_KV_GROUPS
-        offs_g = offs_m - q_step * NUM_KV_GROUPS
+        q_step = tl.minimum(offs_m // NUM_KV_GROUPS, Q_LEN - 1)
+        offs_g = tl.minimum(offs_m - (offs_m // NUM_KV_GROUPS) * NUM_KV_GROUPS, NUM_KV_GROUPS - 1)
         q_heads = pid_kv * NUM_KV_GROUPS + offs_g
 
         seq_len = tl.load(seq_lens_ptr + pid_b)
@@ -306,10 +312,10 @@ if HAVE_TRITON:
         q0 = tl.load(q_base + offs_p[None, :] * 2 + 0, mask=m_valid[:, None], other=0.0).to(tl.float16)
         q1 = tl.load(q_base + offs_p[None, :] * 2 + 1, mask=m_valid[:, None], other=0.0).to(tl.float16)
 
-        m_i = tl.full((M_PAD,), -float("inf"), dtype=tl.float32)
-        l_i = tl.zeros((M_PAD,), dtype=tl.float32)
-        acc0 = tl.zeros((M_PAD, PACK_D), dtype=tl.float32)
-        acc1 = tl.zeros((M_PAD, PACK_D), dtype=tl.float32)
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc0 = tl.zeros((BLOCK_M, PACK_D), dtype=tl.float32)
+        acc1 = tl.zeros((BLOCK_M, PACK_D), dtype=tl.float32)
 
         for tile_idx in range(tile_lo, tile_hi):
             pos0 = tile_idx * TILE_T
@@ -342,7 +348,7 @@ if HAVE_TRITON:
                 other=tl.zeros((TILE_T,), dtype=tl.float16),
             ).to(tl.float32)
 
-            dot_z = tl.zeros((M_PAD, TILE_T), dtype=tl.float32)
+            dot_z = tl.zeros((BLOCK_M, TILE_T), dtype=tl.float32)
             dot_z = tl.dot(q0, tl.trans(kv0), dot_z)
             dot_z = tl.dot(q1, tl.trans(kv1), dot_z)
             if Q_LEN > 1:
@@ -421,26 +427,29 @@ if HAVE_TRITON:
         VSC_OFF: tl.constexpr,
         NUM_KV_GROUPS: tl.constexpr,
         Q_LEN: tl.constexpr,
-        M_PAD: tl.constexpr,
+        NUM_M_TILES: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         NUM_SPLITS: tl.constexpr,
         SLIDING_WINDOW: tl.constexpr,
         TILE_T: tl.constexpr,
     ):
-        """Unified (B, Hk, NUM_SPLITS) 4+1 bit-sliced 5-bit XMX FlashDecoding + Speculative Verify.
+        """Unified (B*NUM_M_TILES, Hk, NUM_SPLITS) 4+1 bit-sliced 5-bit XMX FlashDecoding + Speculative Verify.
 
         Uses identical 2-dot nibble path to 4b4b + 1-bit sign flip (0 extra bytes, ~3x faster than 5-byte straddled).
         """
-        pid_b = tl.program_id(0)
+        pid_bm = tl.program_id(0)
+        pid_b = pid_bm // NUM_M_TILES
+        pid_m = pid_bm - pid_b * NUM_M_TILES
         pid_kv = tl.program_id(1)
         pid_s = tl.program_id(2)
 
         M_ACT: tl.constexpr = Q_LEN * NUM_KV_GROUPS
-        offs_m = tl.arange(0, M_PAD)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         m_valid = offs_m < M_ACT
-        q_step = offs_m // NUM_KV_GROUPS
-        offs_g = offs_m - q_step * NUM_KV_GROUPS
+        q_step = tl.minimum(offs_m // NUM_KV_GROUPS, Q_LEN - 1)
+        offs_g = tl.minimum(offs_m - (offs_m // NUM_KV_GROUPS) * NUM_KV_GROUPS, NUM_KV_GROUPS - 1)
         q_heads = pid_kv * NUM_KV_GROUPS + offs_g
 
         seq_len = tl.load(seq_lens_ptr + pid_b)
@@ -471,10 +480,10 @@ if HAVE_TRITON:
         q0 = tl.load(q_base + offs_p[None, :] * 2 + 0, mask=m_valid[:, None], other=0.0).to(tl.float16)
         q1 = tl.load(q_base + offs_p[None, :] * 2 + 1, mask=m_valid[:, None], other=0.0).to(tl.float16)
 
-        m_i = tl.full((M_PAD,), -float("inf"), dtype=tl.float32)
-        l_i = tl.zeros((M_PAD,), dtype=tl.float32)
-        acc0 = tl.zeros((M_PAD, HALF_D), dtype=tl.float32)
-        acc1 = tl.zeros((M_PAD, HALF_D), dtype=tl.float32)
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc0 = tl.zeros((BLOCK_M, HALF_D), dtype=tl.float32)
+        acc1 = tl.zeros((BLOCK_M, HALF_D), dtype=tl.float32)
 
         for tile_idx in range(tile_lo, tile_hi):
             pos0 = tile_idx * TILE_T
@@ -510,7 +519,7 @@ if HAVE_TRITON:
                 other=tl.zeros((TILE_T,), dtype=tl.float16),
             ).to(tl.float32)
 
-            dot_z = tl.zeros((M_PAD, TILE_T), dtype=tl.float32)
+            dot_z = tl.zeros((BLOCK_M, TILE_T), dtype=tl.float32)
             dot_z = tl.dot(q0, tl.trans(kv0), dot_z)
             dot_z = tl.dot(q1, tl.trans(kv1), dot_z)
             if Q_LEN > 1:
@@ -594,8 +603,9 @@ def _launch_splitk(
         ns = 16
 
     m_act = q_len * num_kv_groups
-    m_pad = max(16, 1 << (m_act - 1).bit_length())
-    # Keep TILE_T=16 and num_warps=4 to fit kv0/kv1 inside Xe2 GRF registers with zero spill
+    # Fix BLOCK_M=16 and tile M across grid_m so D=256 MTP verify never exceeds Xe2's 64 KiB GRF ceiling
+    block_m = 16
+    num_m_tiles = (m_act + block_m - 1) // block_m
     tile_t = 16
     n_warps = 4
 
@@ -615,7 +625,7 @@ def _launch_splitk(
         cb_v = cb_k
         kernel = _manifold_paged_decode_5b_splitk_kernel
 
-    kernel[(B, Hk, ns)](
+    kernel[(B * num_m_tiles, Hk, ns)](
         q_rot,
         kv_cache,
         bt,
@@ -645,7 +655,8 @@ def _launch_splitk(
         VSC_OFF=offs["v_sc"][0],
         NUM_KV_GROUPS=num_kv_groups,
         Q_LEN=q_len,
-        M_PAD=m_pad,
+        NUM_M_TILES=num_m_tiles,
+        BLOCK_M=block_m,
         BLOCK_SIZE=block_size,
         HEAD_DIM=D,
         NUM_SPLITS=ns,
