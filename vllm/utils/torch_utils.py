@@ -52,6 +52,7 @@ STR_DTYPE_TO_TORCH_DTYPE = {
     "turboquant_3bit_nc": torch.uint8,
     "ultraquant_4bit": torch.uint8,
     "manifold_2b2b": torch.uint8,
+    "manifold_4b4b": torch.uint8,
     "manifold_5b5b_fp16": torch.uint8,
     "nvfp4": torch.uint8,
     "nvfp4_4over6": torch.uint8,

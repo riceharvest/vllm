@@ -52,6 +52,7 @@ CacheDType = Literal[
     "turboquant_3bit_nc",
     "ultraquant_4bit",
     "manifold_2b2b",
+    "manifold_4b4b",
     "manifold_5b5b_fp16",
     "int4_per_token_head",
     "int8_per_token_head",

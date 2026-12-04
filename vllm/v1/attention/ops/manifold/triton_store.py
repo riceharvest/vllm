@@ -45,9 +45,10 @@ if HAVE_TRITON:
         V_OFF: tl.constexpr,
         VSC_OFF: tl.constexpr,
         HEAD_DIM: tl.constexpr,
-        INV_ONE_MINUS_DELTA: tl.constexpr,
+        INV_ONE_MINUS_DELTA_K: tl.constexpr,
+        INV_ONE_MINUS_DELTA_V: tl.constexpr,
     ):
-        """Fused graph-safe 2-bit Lloyd-Max quantize + pack + scatter store (zero host sync)."""
+        """Fused graph-safe 2-bit ManifoldKV-v2 Lloyd-Max quantize + pack + scatter store."""
         pid_n = tl.program_id(0)
         pid_h = tl.program_id(1)
         slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
@@ -67,7 +68,7 @@ if HAVE_TRITON:
 
         slot_base = kv_cache_ptr + slot * stride_cs + pid_h * stride_ch
 
-        # --- Keys (RMS-matched scale) ---
+        # --- Keys (ManifoldKV-v2 Bussgang unbiased scale s_OLS / (1 - delta_2)) ---
         kb = k_rot_ptr + pid_n * stride_kn + pid_h * stride_kh
         x0 = tl.load(kb + offs_p * 4 + 0)
         x1 = tl.load(kb + offs_p * 4 + 1)
@@ -87,13 +88,14 @@ if HAVE_TRITON:
         qv1 = tl.where(q1 == 0, c0, tl.where(q1 == 1, c1, tl.where(q1 == 2, c2, c3)))
         qv2 = tl.where(q2 == 0, c0, tl.where(q2 == 1, c1, tl.where(q2 == 2, c2, c3)))
         qv3 = tl.where(q3 == 0, c0, tl.where(q3 == 1, c1, tl.where(q3 == 2, c2, c3)))
-        q_rms = tl.sqrt(tl.sum(qv0 * qv0 + qv1 * qv1 + qv2 * qv2 + qv3 * qv3, axis=0) / HEAD_DIM + 1e-12)
-        k_sc = tl.minimum(tl.maximum(rms / q_rms, -65504.0), 65504.0)
+        k_num = tl.sum(x0 * qv0 + x1 * qv1 + x2 * qv2 + x3 * qv3, axis=0)
+        k_den = tl.sum(qv0 * qv0 + qv1 * qv1 + qv2 * qv2 + qv3 * qv3, axis=0) + 1e-12
+        k_sc = tl.minimum(tl.maximum((k_num / k_den) * INV_ONE_MINUS_DELTA_K, -65504.0), 65504.0)
         packed_k = (q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)).to(tl.uint8)
         tl.store(slot_base + K_OFF + offs_p, packed_k)
         tl.store((slot_base + KSC_OFF).to(tl.pointer_type(tl.float16)), k_sc.to(tl.float16))
 
-        # --- Values (unbiased scale s_OLS / (1 - delta_2)) ---
+        # --- Values (ManifoldKV-v2 Bussgang unbiased scale s_OLS / (1 - delta_2)) ---
         vb = v_rot_ptr + pid_n * stride_vn + pid_h * stride_vh
         y0 = tl.load(vb + offs_p * 4 + 0)
         y1 = tl.load(vb + offs_p * 4 + 1)
@@ -115,8 +117,85 @@ if HAVE_TRITON:
         vv3 = tl.where(vq3 == 0, c0, tl.where(vq3 == 1, c1, tl.where(vq3 == 2, c2, c3)))
         num = tl.sum(y0 * vv0 + y1 * vv1 + y2 * vv2 + y3 * vv3, axis=0)
         den = tl.sum(vv0 * vv0 + vv1 * vv1 + vv2 * vv2 + vv3 * vv3, axis=0) + 1e-12
-        v_sc = tl.minimum(tl.maximum((num / den) * INV_ONE_MINUS_DELTA, -65504.0), 65504.0)
+        v_sc = tl.minimum(tl.maximum((num / den) * INV_ONE_MINUS_DELTA_V, -65504.0), 65504.0)
         packed_v = (vq0 | (vq1 << 2) | (vq2 << 4) | (vq3 << 6)).to(tl.uint8)
+        tl.store(slot_base + V_OFF + offs_p, packed_v)
+        tl.store((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16)), v_sc.to(tl.float16))
+
+    @triton.jit
+    def _bsearch_4b(z, thr_ptr):
+        """4-step branchless binary search over 15 sorted thresholds -> [0..15]."""
+        lo = tl.zeros_like(z).to(tl.int32)
+        lo = tl.where(z >= tl.load(thr_ptr + 7), lo + 8, lo)
+        lo = tl.where(z >= tl.load(thr_ptr + tl.minimum(lo + 3, 14)), lo + 4, lo)
+        lo = tl.where(z >= tl.load(thr_ptr + tl.minimum(lo + 1, 14)), lo + 2, lo)
+        lo = tl.where((lo < 15) & (z >= tl.load(thr_ptr + tl.minimum(lo, 14))), lo + 1, lo)
+        return lo
+
+    @triton.jit
+    def _manifold_store_4b_kernel(
+        k_rot_ptr,  # (N, Hk, D) fp32
+        v_rot_ptr,  # (N, Hk, D) fp32
+        kv_cache_ptr,  # (total_slots, Hk, slot_size) uint8
+        slot_mapping_ptr,  # (N,) int64/int32
+        cb_ptr,  # (16,) fp32
+        thr_ptr,  # (15,) fp32
+        stride_kn,
+        stride_kh,
+        stride_vn,
+        stride_vh,
+        stride_cs,
+        stride_ch,
+        K_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        INV_ONE_MINUS_DELTA_K: tl.constexpr,
+        INV_ONE_MINUS_DELTA_V: tl.constexpr,
+    ):
+        """Fused graph-safe 4-bit ManifoldKV-v2 nibble-packed quantize + scatter store."""
+        pid_n = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
+        if slot < 0:
+            return
+
+        PACK_D: tl.constexpr = HEAD_DIM // 2
+        offs_p = tl.arange(0, PACK_D)
+        slot_base = kv_cache_ptr + slot * stride_cs + pid_h * stride_ch
+
+        # --- Keys (Bussgang unbiased scale) ---
+        kb = k_rot_ptr + pid_n * stride_kn + pid_h * stride_kh
+        x0 = tl.load(kb + offs_p * 2 + 0)
+        x1 = tl.load(kb + offs_p * 2 + 1)
+        rms = tl.sqrt(tl.sum(x0 * x0 + x1 * x1, axis=0) / HEAD_DIM + 1e-12)
+        inv_rms = 1.0 / rms
+        q0 = _bsearch_4b(x0 * inv_rms, thr_ptr)
+        q1 = _bsearch_4b(x1 * inv_rms, thr_ptr)
+        qv0 = tl.load(cb_ptr + q0)
+        qv1 = tl.load(cb_ptr + q1)
+        k_num = tl.sum(x0 * qv0 + x1 * qv1, axis=0)
+        k_den = tl.sum(qv0 * qv0 + qv1 * qv1, axis=0) + 1e-12
+        k_sc = tl.minimum(tl.maximum((k_num / k_den) * INV_ONE_MINUS_DELTA_K, -65504.0), 65504.0)
+        packed_k = (q0 | (q1 << 4)).to(tl.uint8)
+        tl.store(slot_base + K_OFF + offs_p, packed_k)
+        tl.store((slot_base + KSC_OFF).to(tl.pointer_type(tl.float16)), k_sc.to(tl.float16))
+
+        # --- Values (Bussgang unbiased scale) ---
+        vb = v_rot_ptr + pid_n * stride_vn + pid_h * stride_vh
+        y0 = tl.load(vb + offs_p * 2 + 0)
+        y1 = tl.load(vb + offs_p * 2 + 1)
+        vrms = tl.sqrt(tl.sum(y0 * y0 + y1 * y1, axis=0) / HEAD_DIM + 1e-12)
+        inv_vrms = 1.0 / vrms
+        vq0 = _bsearch_4b(y0 * inv_vrms, thr_ptr)
+        vq1 = _bsearch_4b(y1 * inv_vrms, thr_ptr)
+        vv0 = tl.load(cb_ptr + vq0)
+        vv1 = tl.load(cb_ptr + vq1)
+        num = tl.sum(y0 * vv0 + y1 * vv1, axis=0)
+        den = tl.sum(vv0 * vv0 + vv1 * vv1, axis=0) + 1e-12
+        v_sc = tl.minimum(tl.maximum((num / den) * INV_ONE_MINUS_DELTA_V, -65504.0), 65504.0)
+        packed_v = (vq0 | (vq1 << 4)).to(tl.uint8)
         tl.store(slot_base + V_OFF + offs_p, packed_v)
         tl.store((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16)), v_sc.to(tl.float16))
 
@@ -155,7 +234,8 @@ if HAVE_TRITON:
         V_OFF: tl.constexpr,
         VSC_OFF: tl.constexpr,
         HEAD_DIM: tl.constexpr,
-        INV_ONE_MINUS_DELTA: tl.constexpr,
+        INV_ONE_MINUS_DELTA_K: tl.constexpr,
+        INV_ONE_MINUS_DELTA_V: tl.constexpr,
     ):
         """Fused graph-safe 5-bit FP16-scale quantize + pack + scatter store (zero host sync)."""
         pid_n = tl.program_id(0)
@@ -195,11 +275,9 @@ if HAVE_TRITON:
         qv2 = tl.load(cb_ptr + q2); qv3 = tl.load(cb_ptr + q3)
         qv4 = tl.load(cb_ptr + q4); qv5 = tl.load(cb_ptr + q5)
         qv6 = tl.load(cb_ptr + q6); qv7 = tl.load(cb_ptr + q7)
-        q_rms = tl.sqrt(
-            tl.sum(qv0*qv0 + qv1*qv1 + qv2*qv2 + qv3*qv3 + qv4*qv4 + qv5*qv5 + qv6*qv6 + qv7*qv7, axis=0) / HEAD_DIM
-            + 1e-12
-        )
-        k_sc = tl.minimum(tl.maximum(rms / q_rms, -65504.0), 65504.0)
+        k_num = tl.sum(x0*qv0 + x1*qv1 + x2*qv2 + x3*qv3 + x4*qv4 + x5*qv5 + x6*qv6 + x7*qv7, axis=0)
+        k_den = tl.sum(qv0*qv0 + qv1*qv1 + qv2*qv2 + qv3*qv3 + qv4*qv4 + qv5*qv5 + qv6*qv6 + qv7*qv7, axis=0) + 1e-12
+        k_sc = tl.minimum(tl.maximum((k_num / k_den) * INV_ONE_MINUS_DELTA_K, -65504.0), 65504.0)
         kw = (
             q0.to(tl.int64)
             | (q1.to(tl.int64) << 5)
@@ -246,7 +324,7 @@ if HAVE_TRITON:
         vv6 = tl.load(cb_ptr + vq6); vv7 = tl.load(cb_ptr + vq7)
         num = tl.sum(y0*vv0 + y1*vv1 + y2*vv2 + y3*vv3 + y4*vv4 + y5*vv5 + y6*vv6 + y7*vv7, axis=0)
         den = tl.sum(vv0*vv0 + vv1*vv1 + vv2*vv2 + vv3*vv3 + vv4*vv4 + vv5*vv5 + vv6*vv6 + vv7*vv7, axis=0) + 1e-12
-        v_sc = tl.minimum(tl.maximum((num / den) * INV_ONE_MINUS_DELTA, -65504.0), 65504.0)
+        v_sc = tl.minimum(tl.maximum((num / den) * INV_ONE_MINUS_DELTA_V, -65504.0), 65504.0)
         vw = (
             vq0.to(tl.int64)
             | (vq1.to(tl.int64) << 5)
@@ -323,7 +401,12 @@ def manifold_store(
     if HAVE_TRITON and on_gpu and (D & (D - 1)) == 0 and preset.k_bits == preset.v_bits:
         cb, thr = get_lloyd_max_codebook(preset.k_bits, key.device)
         offs = slot_offsets(D, preset)
-        kernel = _manifold_store_2b_kernel if preset.k_bits == 2 else _manifold_store_5b_kernel
+        if preset.k_bits == 2:
+            kernel = _manifold_store_2b_kernel
+        elif preset.k_bits == 4:
+            kernel = _manifold_store_4b_kernel
+        else:
+            kernel = _manifold_store_5b_kernel
         kernel[(N, Hk)](
             k_rot,
             v_rot,
@@ -342,12 +425,15 @@ def manifold_store(
             V_OFF=offs["v_codes"][0],
             VSC_OFF=offs["v_sc"][0],
             HEAD_DIM=D,
-            INV_ONE_MINUS_DELTA=(1.0 / (1.0 - LM_DELTA[preset.v_bits])) if preset.v_unbiased else 1.0,
+            INV_ONE_MINUS_DELTA_K=(1.0 / (1.0 - LM_DELTA[preset.k_bits])) if preset.k_unbiased else 1.0,
+            INV_ONE_MINUS_DELTA_V=(1.0 / (1.0 - LM_DELTA[preset.v_bits])) if preset.v_unbiased else 1.0,
         )
         return
 
     # CPU reference fallback
-    k_codes, k_sc_b = _quantize_rotated_tensor(k_rot, preset.k_bits, scale_mode="rms")
+    k_codes, k_sc_b = _quantize_rotated_tensor(
+        k_rot, preset.k_bits, scale_mode=("unbiased" if preset.k_unbiased else "rms")
+    )
     v_codes, v_sc_b = _quantize_rotated_tensor(
         v_rot, preset.v_bits, scale_mode=("unbiased" if preset.v_unbiased else "rms")
     )

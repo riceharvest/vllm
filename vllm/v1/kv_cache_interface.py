@@ -60,6 +60,7 @@ class KVQuantMode(IntEnum):
     # ManifoldKV: RHT-rotated Lloyd-Max + unbiased V scale, packed K+V per slot.
     MANIFOLD_2B2B = 12
     MANIFOLD_5B5B_FP16 = 13
+    MANIFOLD_4B4B = 14
 
     @property
     def is_per_token_head(self) -> bool:
@@ -95,6 +96,7 @@ class KVQuantMode(IntEnum):
         """True for any ManifoldKV quantization mode."""
         return self in (
             KVQuantMode.MANIFOLD_2B2B,
+            KVQuantMode.MANIFOLD_4B4B,
             KVQuantMode.MANIFOLD_5B5B_FP16,
         )
 

@@ -217,6 +217,145 @@ if HAVE_TRITON:
         )
 
     @triton.jit
+    def _manifold_paged_decode_4b_splitk_kernel(
+        q_rot_ptr,  # (B, Hq, D) fp32
+        kv_cache_ptr,  # (num_blocks, block_size, Hk, slot_size) uint8
+        block_table_ptr,  # (B, max_num_blocks) int32
+        seq_lens_ptr,  # (B,) int32
+        cb_k_ptr,  # (16,) fp32
+        cb_v_ptr,  # (16,) fp32
+        mid_o_ptr,  # (B, Hq, NUM_SPLITS, D) fp32
+        mid_lse_ptr,  # (B, Hq, NUM_SPLITS) fp32
+        scale,
+        stride_qb,
+        stride_qh,
+        stride_cb,
+        stride_ct,
+        stride_ch,
+        stride_btb,
+        stride_mob,
+        stride_moh,
+        stride_mos,
+        stride_lb,
+        stride_lh,
+        K_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        NUM_KV_GROUPS: tl.constexpr,
+        G_PAD: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        SLIDING_WINDOW: tl.constexpr,
+        TILE_T: tl.constexpr,
+    ):
+        """GQA-grouped (B, Hk, NUM_SPLITS) block-tiled TensorCore/XMX 4-bit FlashDecoding."""
+        pid_b = tl.program_id(0)
+        pid_kv = tl.program_id(1)
+        pid_s = tl.program_id(2)
+
+        offs_g = tl.arange(0, G_PAD)
+        g_valid = offs_g < NUM_KV_GROUPS
+        q_heads = pid_kv * NUM_KV_GROUPS + offs_g
+
+        seq_len = tl.load(seq_lens_ptr + pid_b)
+        start_all = 0
+        if SLIDING_WINDOW > 0:
+            start_all = tl.maximum(0, seq_len - SLIDING_WINDOW)
+        eff_len = tl.maximum(0, seq_len - start_all)
+
+        t_start_all = start_all // TILE_T
+        t_end_all = (seq_len + TILE_T - 1) // TILE_T
+        n_tiles = tl.maximum(0, t_end_all - t_start_all)
+        tiles_per_split = (n_tiles + NUM_SPLITS - 1) // NUM_SPLITS
+        tile_lo = t_start_all + pid_s * tiles_per_split
+        tile_hi = tl.minimum(t_end_all, tile_lo + tiles_per_split)
+
+        lse_addrs = mid_lse_ptr + pid_b * stride_lb + q_heads * stride_lh + pid_s
+        if eff_len <= 0:
+            tile_hi = tile_lo
+
+        PACK_D: tl.constexpr = HEAD_DIM // 2
+        offs_p = tl.arange(0, PACK_D)
+        offs_t = tl.arange(0, TILE_T)
+
+        q_base = q_rot_ptr + pid_b * stride_qb + q_heads[:, None] * stride_qh
+        q0 = tl.load(q_base + offs_p[None, :] * 2 + 0, mask=g_valid[:, None], other=0.0).to(tl.float16)
+        q1 = tl.load(q_base + offs_p[None, :] * 2 + 1, mask=g_valid[:, None], other=0.0).to(tl.float16)
+
+        m_i = tl.full((G_PAD,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((G_PAD,), dtype=tl.float32)
+        acc0 = tl.zeros((G_PAD, PACK_D), dtype=tl.float32)
+        acc1 = tl.zeros((G_PAD, PACK_D), dtype=tl.float32)
+
+        for tile_idx in range(tile_lo, tile_hi):
+            pos0 = tile_idx * TILE_T
+            pos = pos0 + offs_t
+            valid = (pos >= start_all) & (pos < seq_len)
+
+            blk_idx = pos0 // BLOCK_SIZE
+            blk_off0 = pos0 - blk_idx * BLOCK_SIZE
+            phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx)
+            tile_base = (
+                kv_cache_ptr
+                + phys_blk * stride_cb
+                + (blk_off0 + offs_t[:, None]) * stride_ct
+                + pid_kv * stride_ch
+            )
+            sc_base = (
+                kv_cache_ptr
+                + phys_blk * stride_cb
+                + (blk_off0 + offs_t) * stride_ct
+                + pid_kv * stride_ch
+            )
+
+            kb = tl.load(tile_base + K_OFF + offs_p[None, :], mask=valid[:, None], other=0).to(tl.int32)
+            kv0 = tl.load(cb_k_ptr + (kb & 0x0F)).to(tl.float16)
+            kv1 = tl.load(cb_k_ptr + ((kb >> 4) & 0x0F)).to(tl.float16)
+
+            k_sc = tl.load(
+                (sc_base + KSC_OFF).to(tl.pointer_type(tl.float16)),
+                mask=valid,
+                other=tl.zeros((TILE_T,), dtype=tl.float16),
+            ).to(tl.float32)
+
+            dot_z = tl.zeros((G_PAD, TILE_T), dtype=tl.float32)
+            dot_z = tl.dot(q0, tl.trans(kv0), dot_z)
+            dot_z = tl.dot(q1, tl.trans(kv1), dot_z)
+            logits = tl.where(valid[None, :], scale * (dot_z * k_sc[None, :]), -float("inf"))
+
+            tile_max = tl.max(logits, axis=1)
+            m_new = tl.maximum(m_i, tile_max)
+            alpha = tl.where(m_new > -1e30, tl.exp(m_i - m_new), 0.0)
+            p = tl.where(valid[None, :], tl.exp(logits - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+            vb = tl.load(tile_base + V_OFF + offs_p[None, :], mask=valid[:, None], other=0).to(tl.int32)
+            vv0 = tl.load(cb_v_ptr + (vb & 0x0F)).to(tl.float16)
+            vv1 = tl.load(cb_v_ptr + ((vb >> 4) & 0x0F)).to(tl.float16)
+
+            v_sc = tl.load(
+                (sc_base + VSC_OFF).to(tl.pointer_type(tl.float16)),
+                mask=valid,
+                other=tl.zeros((TILE_T,), dtype=tl.float16),
+            ).to(tl.float32)
+            pv = (p * v_sc[None, :]).to(tl.float16)
+            acc0 = tl.dot(pv, vv0, acc0 * alpha[:, None])
+            acc1 = tl.dot(pv, vv1, acc1 * alpha[:, None])
+
+        inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
+        mo_base = mid_o_ptr + pid_b * stride_mob + q_heads[:, None] * stride_moh + pid_s * stride_mos
+        tl.store(mo_base + offs_p[None, :] * 2 + 0, acc0 * inv_l, mask=g_valid[:, None])
+        tl.store(mo_base + offs_p[None, :] * 2 + 1, acc1 * inv_l, mask=g_valid[:, None])
+        tl.store(
+            lse_addrs,
+            tl.where(l_i > 0.0, m_i + tl.log(tl.maximum(l_i, 1e-30)), -float("inf")),
+            mask=g_valid,
+        )
+
+    @triton.jit
     def _manifold_paged_decode_5b_splitk_kernel(
         q_rot_ptr,  # (B, Hq, D) fp32
         kv_cache_ptr,  # (num_blocks, block_size, Hk, slot_size) uint8
@@ -461,11 +600,12 @@ def manifold_paged_decode_attention(
         mid_o = torch.zeros((B, Hq, ns, D), device=query.device, dtype=torch.float32)
         mid_lse = torch.full((B, Hq, ns), float("-inf"), device=query.device, dtype=torch.float32)
 
-        kernel = (
-            _manifold_paged_decode_2b_splitk_kernel
-            if preset.k_bits == 2
-            else _manifold_paged_decode_5b_splitk_kernel
-        )
+        if preset.k_bits == 2:
+            kernel = _manifold_paged_decode_2b_splitk_kernel
+        elif preset.k_bits == 4:
+            kernel = _manifold_paged_decode_4b_splitk_kernel
+        else:
+            kernel = _manifold_paged_decode_5b_splitk_kernel
         kernel[(B, Hk, ns)](
             q_rot,
             kv_cache,

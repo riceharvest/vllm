@@ -13,10 +13,12 @@ Per-head per-position slot layout in ``kv_cache`` of shape
 
 Effective compression vs BF16/FP16 (4*D B/head/tok):
   - ``manifold_2b2b``:       68 B (D=128, 7.53x) / 132 B (D=256, 7.76x)
+  - ``manifold_4b4b``:      132 B (D=128, 3.88x) / 260 B (D=256, 3.94x)
   - ``manifold_5b5b_fp16``: 164 B (D=128, 3.12x) / 324 B (D=256, 3.16x)
 
 Bit-packing is LSB-first planar (zero wasted bits):
   - 2-bit: 4 codes -> 1 byte
+  - 4-bit: 2 codes -> 1 byte
   - 5-bit: 8 codes -> 5 bytes
 """
 from __future__ import annotations
@@ -26,15 +28,22 @@ from dataclasses import dataclass
 import torch
 
 # Exact optimal N(0, 1) Lloyd-Max distortion delta_b = E[(Z - Q_b(Z))^2]
-# Used for unbiased value scaling: s_unbiased = s_OLS / (1 - delta_b)
+# Used for ManifoldKV-v2 Bussgang unbiased K and V scaling: s_unbiased = s_OLS / (1 - delta_b)
 LM_DELTA: dict[int, float] = {
     2: 0.11748021,
+    4: 0.00949700,
     5: 0.00250467,
 }
 
 # Exact symmetric N(0, 1) Lloyd-Max centroids (Max 1960 / Panter-Dite)
 _SYMMETRIC_CB_2: tuple[float, ...] = (
     -1.5104176, -0.4527800, 0.4527800, 1.5104176,
+)
+_SYMMETRIC_CB_4: tuple[float, ...] = (
+    -2.7325926, -2.0690169, -1.6180494, -1.2561598,
+    -0.9423438, -0.6567580, -0.3880492, -0.1283978,
+     0.1283978,  0.3880492,  0.6567580,  0.9423438,
+     1.2561598,  1.6180494,  2.0690169,  2.7325926,
 )
 _SYMMETRIC_CB_5: tuple[float, ...] = (
     -3.0311265, -2.4289942, -2.0356550, -1.7348763,
@@ -56,6 +65,7 @@ class ManifoldPreset:
     k_bits: int
     v_bits: int
     fp16_scales: bool = True
+    k_unbiased: bool = True
     v_unbiased: bool = True
 
     @property
@@ -69,6 +79,7 @@ class ManifoldPreset:
 
 MANIFOLD_PRESETS: dict[str, ManifoldPreset] = {
     "manifold_2b2b": ManifoldPreset("manifold_2b2b", k_bits=2, v_bits=2, fp16_scales=True),
+    "manifold_4b4b": ManifoldPreset("manifold_4b4b", k_bits=4, v_bits=4, fp16_scales=True),
     "manifold_5b5b_fp16": ManifoldPreset("manifold_5b5b_fp16", k_bits=5, v_bits=5, fp16_scales=True),
 }
 
@@ -122,10 +133,12 @@ def get_lloyd_max_codebook(
         return _LM_CACHE[key]
     if bits == 2:
         c = torch.tensor(_SYMMETRIC_CB_2, device=dev, dtype=torch.float32)
+    elif bits == 4:
+        c = torch.tensor(_SYMMETRIC_CB_4, device=dev, dtype=torch.float32)
     elif bits == 5:
         c = torch.tensor(_SYMMETRIC_CB_5, device=dev, dtype=torch.float32)
     else:
-        raise ValueError(f"Unsupported ManifoldKV bit-width {bits}; expected 2 or 5")
+        raise ValueError(f"Unsupported ManifoldKV bit-width {bits}; expected 2, 4, or 5")
     t = 0.5 * (c[:-1] + c[1:])
     res = (c, t)
     _LM_CACHE[key] = res
@@ -159,6 +172,9 @@ def pack_bits(codes: torch.Tensor, bits: int) -> torch.Tensor:
     if bits == 2:
         g = c.reshape(*lead, D // 4, 4)
         return (g[..., 0] | (g[..., 1] << 2) | (g[..., 2] << 4) | (g[..., 3] << 6)).contiguous()
+    if bits == 4:
+        g = c.reshape(*lead, D // 2, 2)
+        return (g[..., 0] | (g[..., 1] << 4)).contiguous()
     if bits == 5:
         g = c.reshape(*lead, D // 8, 8).to(torch.int64)
         w = (
@@ -186,6 +202,10 @@ def unpack_bits(packed: torch.Tensor, bits: int, D: int) -> torch.Tensor:
         c2 = (p >> 4) & 0x03
         c3 = (p >> 6) & 0x03
         return torch.stack([c0, c1, c2, c3], dim=-1).reshape(*lead, D).to(torch.long)
+    if bits == 4:
+        c0 = p & 0x0F
+        c1 = (p >> 4) & 0x0F
+        return torch.stack([c0, c1], dim=-1).reshape(*lead, D).to(torch.long)
     if bits == 5:
         g = p.reshape(*lead, D // 8, 5).to(torch.int64)
         w = (

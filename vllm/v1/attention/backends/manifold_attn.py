@@ -51,6 +51,7 @@ logger = init_logger(__name__)
 
 _MANIFOLD_DTYPES: list[CacheDType] = [
     "manifold_2b2b",
+    "manifold_4b4b",
     "manifold_5b5b_fp16",
 ]
 
