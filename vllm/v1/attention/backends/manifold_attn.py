@@ -24,7 +24,11 @@ import torch.nn.functional as F
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionType
-from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+from vllm.v1.attention.backends.fa_utils import (
+    flash_attn_varlen_func,
+    get_flash_attn_version,
+    is_flash_attn_varlen_func_available,
+)
 from vllm.v1.attention.backends.turboquant_attn import (
     _HAS_FLASH_ATTN,
     TurboQuantAttentionBackend,
@@ -39,11 +43,14 @@ from vllm.v1.attention.ops.manifold.format import (
     slot_size,
 )
 from vllm.v1.attention.ops.manifold.triton_decode import (
+    HAVE_TRITON as _HAVE_MANIFOLD_TRITON,
     manifold_paged_decode_attention,
+    manifold_paged_verify_attention,
 )
 from vllm.v1.attention.ops.manifold.triton_store import (
     manifold_dequant_slots,
     manifold_store,
+    manifold_unpack_paged_to_bf16,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -54,6 +61,26 @@ _MANIFOLD_DTYPES: list[CacheDType] = [
     "manifold_4b4b",
     "manifold_5b5b_fp16",
 ]
+
+# Reusable single-layer BF16 scratch buffers for fast chunked continuation prefill
+# Keyed by (device_str, Hk, D) -> (K_rot_buf, V_rot_buf); shared sequentially across all layers.
+_SCRATCH_KV: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_scratch_kv(
+    device: torch.device, kv_len: int, Hk: int, D: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (str(device), Hk, D)
+    pair = _SCRATCH_KV.get(key)
+    if pair is None or pair[0].shape[0] < kv_len:
+        alloc_len = max(kv_len, 8192)
+        # Round up to next multiple of 8192 to avoid frequent reallocations
+        alloc_len = ((alloc_len + 8191) // 8192) * 8192
+        k_buf = torch.empty((alloc_len, Hk, D), device=device, dtype=torch.bfloat16)
+        v_buf = torch.empty((alloc_len, Hk, D), device=device, dtype=torch.bfloat16)
+        pair = (k_buf, v_buf)
+        _SCRATCH_KV[key] = pair
+    return pair[0][:kv_len], pair[1][:kv_len]
 
 
 class ManifoldAttentionBackend(TurboQuantAttentionBackend):
@@ -358,6 +385,16 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
 
         output = torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
         sw = self.sliding_window
+        on_gpu = query.is_cuda or getattr(query, "is_xpu", False)
+        can_triton = (
+            _HAVE_MANIFOLD_TRITON
+            and on_gpu
+            and (D & (D - 1)) == 0
+            and self.preset.k_bits == self.preset.v_bits
+            and (kv_cache.shape[1] % 16 == 0)
+        )
+        has_fa_varlen = is_flash_attn_varlen_func_available() and flash_attn_varlen_func is not None
+
         for r in range(num_reqs):
             s, e = qsl[r], qsl[r + 1]
             q_len = e - s
@@ -382,6 +419,54 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     .transpose(0, 1)
                     .to(query.dtype)
                 )
+            elif can_triton and q_len <= 16 and q_len < kv_len:
+                # Single-pass Xe2/CUDA Split-K speculative-verify kernel (MTP / DSpark / DFlash)
+                out_r = manifold_paged_verify_attention(
+                    query=query[s:e],
+                    kv_cache=kv_cache,
+                    block_table_row=attn_metadata.block_table[r],
+                    kv_len=kv_len,
+                    R_mat=R,
+                    preset=self.preset,
+                    scale=self.scale,
+                    sliding_window=sw,
+                    sinks=self.sinks,
+                )
+            elif (
+                can_triton
+                and has_fa_varlen
+                and self.sinks is None
+                and (sw is None or sw <= 0)
+                and q_len < kv_len
+            ):
+                # Fast single-launch Triton unpack -> reusable 1-layer BF16 scratch -> native Xe2/CUDA FA varlen
+                # Runs directly in Hadamard space (zero R^T matmul on kv_len; single out @ R.T at end!)
+                k_rot, v_rot = _get_scratch_kv(query.device, kv_len, Hk, D)
+                manifold_unpack_paged_to_bf16(
+                    kv_cache=kv_cache,
+                    block_table_row=attn_metadata.block_table[r],
+                    kv_len=kv_len,
+                    head_dim=D,
+                    preset=self.preset,
+                    k_out=k_rot,
+                    v_out=v_rot,
+                )
+                R_f32 = R.to(device=query.device, dtype=torch.float32)
+                q_rot = torch.matmul(query[s:e].float(), R_f32).to(torch.bfloat16)
+                cu_q = torch.tensor([0, q_len], device=query.device, dtype=torch.int32)
+                cu_k = torch.tensor([0, kv_len], device=query.device, dtype=torch.int32)
+                out_rot = flash_attn_varlen_func(
+                    q_rot,
+                    k_rot,
+                    v_rot,
+                    max_seqlen_q=q_len,
+                    cu_seqlens_q=cu_q,
+                    max_seqlen_k=kv_len,
+                    cu_seqlens_k=cu_k,
+                    softmax_scale=self.scale,
+                    causal=True,
+                )
+                out_r = torch.matmul(out_rot.float(), R_f32.T.contiguous()).to(query.dtype)
             else:
                 out_r = self._streaming_tiled_attention(
                     qr=query[s:e].float(),

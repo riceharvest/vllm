@@ -165,8 +165,21 @@ def build_rht_matrix(head_dim: int, device: torch.device | str, seed: int = 1337
     return R.to(device=torch.device(device), dtype=torch.float32).contiguous()
 
 
+def get_lloyd_max_5b_pos(device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the 16 positive magnitudes and 15 positive thresholds for 4+1 bit-sliced 5-bit LM."""
+    cb, _ = get_lloyd_max_codebook(5, device)
+    cb_pos = cb[16:].contiguous()
+    thr_pos = (0.5 * (cb_pos[:-1] + cb_pos[1:])).contiguous()
+    return cb_pos, thr_pos
+
+
 def pack_bits(codes: torch.Tensor, bits: int) -> torch.Tensor:
-    """Pack integer codes ``[..., D]`` (``D % 8 == 0``) into ``[..., D * bits // 8]`` uint8."""
+    """Pack integer codes ``[..., D]`` (``D % 8 == 0``) into ``[..., D * bits // 8]`` uint8.
+
+    5-bit uses 4+1 sign-magnitude bit-sliced layout (0 extra bytes):
+      bytes [0 .. D//2 - 1]         : mag4 (2x 4-bit magnitude indices 0..15 per byte)
+      bytes [D//2 .. 5*D//8 - 1]    : sgn1 (8x 1-bit sign flags per byte, 1 = negative)
+    """
     c = codes.to(torch.uint8)
     *lead, D = c.shape
     if bits == 2:
@@ -176,20 +189,23 @@ def pack_bits(codes: torch.Tensor, bits: int) -> torch.Tensor:
         g = c.reshape(*lead, D // 2, 2)
         return (g[..., 0] | (g[..., 1] << 4)).contiguous()
     if bits == 5:
-        g = c.reshape(*lead, D // 8, 8).to(torch.int64)
-        w = (
-            g[..., 0]
-            | (g[..., 1] << 5)
-            | (g[..., 2] << 10)
-            | (g[..., 3] << 15)
-            | (g[..., 4] << 20)
-            | (g[..., 5] << 25)
-            | (g[..., 6] << 30)
-            | (g[..., 7] << 35)
-        )
-        bs = [((w >> (8 * i)) & 0xFF).to(torch.uint8) for i in range(5)]
-        return torch.stack(bs, dim=-1).reshape(*lead, (D * 5) // 8).contiguous()
-    raise ValueError(f"Unsupported bit-width {bits}; expected 2 or 5")
+        is_neg = c < 16
+        mag = torch.where(is_neg, (15 - c), (c - 16)).to(torch.uint8)
+        mg = mag.reshape(*lead, D // 2, 2)
+        mag4 = (mg[..., 0] | (mg[..., 1] << 4)).contiguous()
+        sg = is_neg.to(torch.uint8).reshape(*lead, D // 8, 8)
+        sgn1 = (
+            sg[..., 0]
+            | (sg[..., 1] << 1)
+            | (sg[..., 2] << 2)
+            | (sg[..., 3] << 3)
+            | (sg[..., 4] << 4)
+            | (sg[..., 5] << 5)
+            | (sg[..., 6] << 6)
+            | (sg[..., 7] << 7)
+        ).contiguous()
+        return torch.cat([mag4, sgn1], dim=-1).contiguous()
+    raise ValueError(f"Unsupported bit-width {bits}; expected 2, 4, or 5")
 
 
 def unpack_bits(packed: torch.Tensor, bits: int, D: int) -> torch.Tensor:
@@ -207,14 +223,13 @@ def unpack_bits(packed: torch.Tensor, bits: int, D: int) -> torch.Tensor:
         c1 = (p >> 4) & 0x0F
         return torch.stack([c0, c1], dim=-1).reshape(*lead, D).to(torch.long)
     if bits == 5:
-        g = p.reshape(*lead, D // 8, 5).to(torch.int64)
-        w = (
-            g[..., 0]
-            | (g[..., 1] << 8)
-            | (g[..., 2] << 16)
-            | (g[..., 3] << 24)
-            | (g[..., 4] << 32)
-        )
-        cs = [(w >> (5 * i)) & 0x1F for i in range(8)]
-        return torch.stack(cs, dim=-1).reshape(*lead, D).to(torch.long)
-    raise ValueError(f"Unsupported bit-width {bits}; expected 2 or 5")
+        half_d = D // 2
+        mag4 = p[..., :half_d]
+        sgn1 = p[..., half_d : half_d + (D // 8)]
+        m0 = mag4 & 0x0F
+        m1 = (mag4 >> 4) & 0x0F
+        mag = torch.stack([m0, m1], dim=-1).reshape(*lead, D).to(torch.long)
+        sbits = [((sgn1 >> i) & 1) for i in range(8)]
+        is_neg = torch.stack(sbits, dim=-1).reshape(*lead, D).to(torch.bool)
+        return torch.where(is_neg, 15 - mag, 16 + mag)
+    raise ValueError(f"Unsupported bit-width {bits}; expected 2, 4, or 5")

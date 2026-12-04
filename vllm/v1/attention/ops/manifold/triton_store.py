@@ -8,6 +8,7 @@ import torch
 from vllm.v1.attention.ops.manifold.format import (
     LM_DELTA,
     ManifoldPreset,
+    get_lloyd_max_5b_pos,
     get_lloyd_max_codebook,
     pack_bits,
     slot_offsets,
@@ -200,29 +201,13 @@ if HAVE_TRITON:
         tl.store((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16)), v_sc.to(tl.float16))
 
     @triton.jit
-    def _bsearch_5b(z, thr_ptr):
-        """5-step branchless binary search over 31 sorted thresholds -> [0..31]."""
-        lo = tl.zeros_like(z).to(tl.int32)
-        t15 = tl.load(thr_ptr + 15)
-        lo = tl.where(z >= t15, lo + 16, lo)
-        idx = tl.minimum(lo + 7, 30)
-        lo = tl.where(z >= tl.load(thr_ptr + idx), lo + 8, lo)
-        idx = tl.minimum(lo + 3, 30)
-        lo = tl.where(z >= tl.load(thr_ptr + idx), lo + 4, lo)
-        idx = tl.minimum(lo + 1, 30)
-        lo = tl.where(z >= tl.load(thr_ptr + idx), lo + 2, lo)
-        idx = tl.minimum(lo, 30)
-        lo = tl.where((lo < 31) & (z >= tl.load(thr_ptr + idx)), lo + 1, lo)
-        return lo
-
-    @triton.jit
     def _manifold_store_5b_kernel(
         k_rot_ptr,  # (N, Hk, D) fp32
         v_rot_ptr,  # (N, Hk, D) fp32
         kv_cache_ptr,  # (total_slots, Hk, slot_size) uint8
         slot_mapping_ptr,  # (N,) int64/int32
-        cb_ptr,  # (32,) fp32
-        thr_ptr,  # (31,) fp32
+        cb_pos_ptr,  # (16,) fp32 positive magnitudes
+        thr_pos_ptr,  # (15,) fp32 positive thresholds
         stride_kn,
         stride_kh,
         stride_vn,
@@ -237,7 +222,7 @@ if HAVE_TRITON:
         INV_ONE_MINUS_DELTA_K: tl.constexpr,
         INV_ONE_MINUS_DELTA_V: tl.constexpr,
     ):
-        """Fused graph-safe 5-bit FP16-scale quantize + pack + scatter store (zero host sync)."""
+        """Fused graph-safe 4+1 sign-magnitude bit-sliced 5-bit store (0 extra bytes)."""
         pid_n = tl.program_id(0)
         pid_h = tl.program_id(1)
         slot = tl.load(slot_mapping_ptr + pid_n).to(tl.int64)
@@ -245,10 +230,11 @@ if HAVE_TRITON:
             return
 
         N_GRP: tl.constexpr = HEAD_DIM // 8
+        HALF_D: tl.constexpr = HEAD_DIM // 2
         g = tl.arange(0, N_GRP)
         slot_base = kv_cache_ptr + slot * stride_cs + pid_h * stride_ch
 
-        # --- Keys ---
+        # --- Keys (4+1 sign-magnitude: D//2 mag4 bytes + D//8 sgn1 bytes) ---
         kb = k_rot_ptr + pid_n * stride_kn + pid_h * stride_kh
         x0 = tl.load(kb + g * 8 + 0)
         x1 = tl.load(kb + g * 8 + 1)
@@ -263,39 +249,34 @@ if HAVE_TRITON:
             + 1e-12
         )
         inv_rms = 1.0 / rms
-        q0 = _bsearch_5b(x0 * inv_rms, thr_ptr)
-        q1 = _bsearch_5b(x1 * inv_rms, thr_ptr)
-        q2 = _bsearch_5b(x2 * inv_rms, thr_ptr)
-        q3 = _bsearch_5b(x3 * inv_rms, thr_ptr)
-        q4 = _bsearch_5b(x4 * inv_rms, thr_ptr)
-        q5 = _bsearch_5b(x5 * inv_rms, thr_ptr)
-        q6 = _bsearch_5b(x6 * inv_rms, thr_ptr)
-        q7 = _bsearch_5b(x7 * inv_rms, thr_ptr)
-        qv0 = tl.load(cb_ptr + q0); qv1 = tl.load(cb_ptr + q1)
-        qv2 = tl.load(cb_ptr + q2); qv3 = tl.load(cb_ptr + q3)
-        qv4 = tl.load(cb_ptr + q4); qv5 = tl.load(cb_ptr + q5)
-        qv6 = tl.load(cb_ptr + q6); qv7 = tl.load(cb_ptr + q7)
+        s0 = (x0 < 0.0).to(tl.uint32); m0 = _bsearch_4b(tl.abs(x0) * inv_rms, thr_pos_ptr)
+        s1 = (x1 < 0.0).to(tl.uint32); m1 = _bsearch_4b(tl.abs(x1) * inv_rms, thr_pos_ptr)
+        s2 = (x2 < 0.0).to(tl.uint32); m2 = _bsearch_4b(tl.abs(x2) * inv_rms, thr_pos_ptr)
+        s3 = (x3 < 0.0).to(tl.uint32); m3 = _bsearch_4b(tl.abs(x3) * inv_rms, thr_pos_ptr)
+        s4 = (x4 < 0.0).to(tl.uint32); m4 = _bsearch_4b(tl.abs(x4) * inv_rms, thr_pos_ptr)
+        s5 = (x5 < 0.0).to(tl.uint32); m5 = _bsearch_4b(tl.abs(x5) * inv_rms, thr_pos_ptr)
+        s6 = (x6 < 0.0).to(tl.uint32); m6 = _bsearch_4b(tl.abs(x6) * inv_rms, thr_pos_ptr)
+        s7 = (x7 < 0.0).to(tl.uint32); m7 = _bsearch_4b(tl.abs(x7) * inv_rms, thr_pos_ptr)
+        qv0 = tl.where(s0 != 0, -tl.load(cb_pos_ptr + m0), tl.load(cb_pos_ptr + m0))
+        qv1 = tl.where(s1 != 0, -tl.load(cb_pos_ptr + m1), tl.load(cb_pos_ptr + m1))
+        qv2 = tl.where(s2 != 0, -tl.load(cb_pos_ptr + m2), tl.load(cb_pos_ptr + m2))
+        qv3 = tl.where(s3 != 0, -tl.load(cb_pos_ptr + m3), tl.load(cb_pos_ptr + m3))
+        qv4 = tl.where(s4 != 0, -tl.load(cb_pos_ptr + m4), tl.load(cb_pos_ptr + m4))
+        qv5 = tl.where(s5 != 0, -tl.load(cb_pos_ptr + m5), tl.load(cb_pos_ptr + m5))
+        qv6 = tl.where(s6 != 0, -tl.load(cb_pos_ptr + m6), tl.load(cb_pos_ptr + m6))
+        qv7 = tl.where(s7 != 0, -tl.load(cb_pos_ptr + m7), tl.load(cb_pos_ptr + m7))
         k_num = tl.sum(x0*qv0 + x1*qv1 + x2*qv2 + x3*qv3 + x4*qv4 + x5*qv5 + x6*qv6 + x7*qv7, axis=0)
         k_den = tl.sum(qv0*qv0 + qv1*qv1 + qv2*qv2 + qv3*qv3 + qv4*qv4 + qv5*qv5 + qv6*qv6 + qv7*qv7, axis=0) + 1e-12
         k_sc = tl.minimum(tl.maximum((k_num / k_den) * INV_ONE_MINUS_DELTA_K, -65504.0), 65504.0)
-        kw = (
-            q0.to(tl.int64)
-            | (q1.to(tl.int64) << 5)
-            | (q2.to(tl.int64) << 10)
-            | (q3.to(tl.int64) << 15)
-            | (q4.to(tl.int64) << 20)
-            | (q5.to(tl.int64) << 25)
-            | (q6.to(tl.int64) << 30)
-            | (q7.to(tl.int64) << 35)
-        )
-        tl.store(slot_base + K_OFF + g * 5 + 0, (kw & 0xFF).to(tl.uint8))
-        tl.store(slot_base + K_OFF + g * 5 + 1, ((kw >> 8) & 0xFF).to(tl.uint8))
-        tl.store(slot_base + K_OFF + g * 5 + 2, ((kw >> 16) & 0xFF).to(tl.uint8))
-        tl.store(slot_base + K_OFF + g * 5 + 3, ((kw >> 24) & 0xFF).to(tl.uint8))
-        tl.store(slot_base + K_OFF + g * 5 + 4, ((kw >> 32) & 0xFF).to(tl.uint8))
+        tl.store(slot_base + K_OFF + g * 4 + 0, (m0 | (m1 << 4)).to(tl.uint8))
+        tl.store(slot_base + K_OFF + g * 4 + 1, (m2 | (m3 << 4)).to(tl.uint8))
+        tl.store(slot_base + K_OFF + g * 4 + 2, (m4 | (m5 << 4)).to(tl.uint8))
+        tl.store(slot_base + K_OFF + g * 4 + 3, (m6 | (m7 << 4)).to(tl.uint8))
+        k_sgn = (s0 | (s1 << 1) | (s2 << 2) | (s3 << 3) | (s4 << 4) | (s5 << 5) | (s6 << 6) | (s7 << 7)).to(tl.uint8)
+        tl.store(slot_base + K_OFF + HALF_D + g, k_sgn)
         tl.store((slot_base + KSC_OFF).to(tl.pointer_type(tl.float16)), k_sc.to(tl.float16))
 
-        # --- Values (unbiased scale s_OLS / (1 - delta_5)) ---
+        # --- Values (4+1 sign-magnitude) ---
         vb = v_rot_ptr + pid_n * stride_vn + pid_h * stride_vh
         y0 = tl.load(vb + g * 8 + 0)
         y1 = tl.load(vb + g * 8 + 1)
@@ -310,37 +291,205 @@ if HAVE_TRITON:
             + 1e-12
         )
         inv_vrms = 1.0 / vrms
-        vq0 = _bsearch_5b(y0 * inv_vrms, thr_ptr)
-        vq1 = _bsearch_5b(y1 * inv_vrms, thr_ptr)
-        vq2 = _bsearch_5b(y2 * inv_vrms, thr_ptr)
-        vq3 = _bsearch_5b(y3 * inv_vrms, thr_ptr)
-        vq4 = _bsearch_5b(y4 * inv_vrms, thr_ptr)
-        vq5 = _bsearch_5b(y5 * inv_vrms, thr_ptr)
-        vq6 = _bsearch_5b(y6 * inv_vrms, thr_ptr)
-        vq7 = _bsearch_5b(y7 * inv_vrms, thr_ptr)
-        vv0 = tl.load(cb_ptr + vq0); vv1 = tl.load(cb_ptr + vq1)
-        vv2 = tl.load(cb_ptr + vq2); vv3 = tl.load(cb_ptr + vq3)
-        vv4 = tl.load(cb_ptr + vq4); vv5 = tl.load(cb_ptr + vq5)
-        vv6 = tl.load(cb_ptr + vq6); vv7 = tl.load(cb_ptr + vq7)
+        vs0 = (y0 < 0.0).to(tl.uint32); vm0 = _bsearch_4b(tl.abs(y0) * inv_vrms, thr_pos_ptr)
+        vs1 = (y1 < 0.0).to(tl.uint32); vm1 = _bsearch_4b(tl.abs(y1) * inv_vrms, thr_pos_ptr)
+        vs2 = (y2 < 0.0).to(tl.uint32); vm2 = _bsearch_4b(tl.abs(y2) * inv_vrms, thr_pos_ptr)
+        vs3 = (y3 < 0.0).to(tl.uint32); vm3 = _bsearch_4b(tl.abs(y3) * inv_vrms, thr_pos_ptr)
+        vs4 = (y4 < 0.0).to(tl.uint32); vm4 = _bsearch_4b(tl.abs(y4) * inv_vrms, thr_pos_ptr)
+        vs5 = (y5 < 0.0).to(tl.uint32); vm5 = _bsearch_4b(tl.abs(y5) * inv_vrms, thr_pos_ptr)
+        vs6 = (y6 < 0.0).to(tl.uint32); vm6 = _bsearch_4b(tl.abs(y6) * inv_vrms, thr_pos_ptr)
+        vs7 = (y7 < 0.0).to(tl.uint32); vm7 = _bsearch_4b(tl.abs(y7) * inv_vrms, thr_pos_ptr)
+        vv0 = tl.where(vs0 != 0, -tl.load(cb_pos_ptr + vm0), tl.load(cb_pos_ptr + vm0))
+        vv1 = tl.where(vs1 != 0, -tl.load(cb_pos_ptr + vm1), tl.load(cb_pos_ptr + vm1))
+        vv2 = tl.where(vs2 != 0, -tl.load(cb_pos_ptr + vm2), tl.load(cb_pos_ptr + vm2))
+        vv3 = tl.where(vs3 != 0, -tl.load(cb_pos_ptr + vm3), tl.load(cb_pos_ptr + vm3))
+        vv4 = tl.where(vs4 != 0, -tl.load(cb_pos_ptr + vm4), tl.load(cb_pos_ptr + vm4))
+        vv5 = tl.where(vs5 != 0, -tl.load(cb_pos_ptr + vm5), tl.load(cb_pos_ptr + vm5))
+        vv6 = tl.where(vs6 != 0, -tl.load(cb_pos_ptr + vm6), tl.load(cb_pos_ptr + vm6))
+        vv7 = tl.where(vs7 != 0, -tl.load(cb_pos_ptr + vm7), tl.load(cb_pos_ptr + vm7))
         num = tl.sum(y0*vv0 + y1*vv1 + y2*vv2 + y3*vv3 + y4*vv4 + y5*vv5 + y6*vv6 + y7*vv7, axis=0)
         den = tl.sum(vv0*vv0 + vv1*vv1 + vv2*vv2 + vv3*vv3 + vv4*vv4 + vv5*vv5 + vv6*vv6 + vv7*vv7, axis=0) + 1e-12
         v_sc = tl.minimum(tl.maximum((num / den) * INV_ONE_MINUS_DELTA_V, -65504.0), 65504.0)
-        vw = (
-            vq0.to(tl.int64)
-            | (vq1.to(tl.int64) << 5)
-            | (vq2.to(tl.int64) << 10)
-            | (vq3.to(tl.int64) << 15)
-            | (vq4.to(tl.int64) << 20)
-            | (vq5.to(tl.int64) << 25)
-            | (vq6.to(tl.int64) << 30)
-            | (vq7.to(tl.int64) << 35)
-        )
-        tl.store(slot_base + V_OFF + g * 5 + 0, (vw & 0xFF).to(tl.uint8))
-        tl.store(slot_base + V_OFF + g * 5 + 1, ((vw >> 8) & 0xFF).to(tl.uint8))
-        tl.store(slot_base + V_OFF + g * 5 + 2, ((vw >> 16) & 0xFF).to(tl.uint8))
-        tl.store(slot_base + V_OFF + g * 5 + 3, ((vw >> 24) & 0xFF).to(tl.uint8))
-        tl.store(slot_base + V_OFF + g * 5 + 4, ((vw >> 32) & 0xFF).to(tl.uint8))
+        tl.store(slot_base + V_OFF + g * 4 + 0, (vm0 | (vm1 << 4)).to(tl.uint8))
+        tl.store(slot_base + V_OFF + g * 4 + 1, (vm2 | (vm3 << 4)).to(tl.uint8))
+        tl.store(slot_base + V_OFF + g * 4 + 2, (vm4 | (vm5 << 4)).to(tl.uint8))
+        tl.store(slot_base + V_OFF + g * 4 + 3, (vm6 | (vm7 << 4)).to(tl.uint8))
+        v_sgn = (vs0 | (vs1 << 1) | (vs2 << 2) | (vs3 << 3) | (vs4 << 4) | (vs5 << 5) | (vs6 << 6) | (vs7 << 7)).to(tl.uint8)
+        tl.store(slot_base + V_OFF + HALF_D + g, v_sgn)
         tl.store((slot_base + VSC_OFF).to(tl.pointer_type(tl.float16)), v_sc.to(tl.float16))
+
+    @triton.jit
+    def _manifold_unpack_paged_2b_kernel(
+        kv_cache_ptr,  # (num_blocks, block_size, Hk, slot_size) uint8
+        block_table_ptr,  # (max_num_blocks,) int32
+        cb_k_ptr,  # (4,) fp32
+        cb_v_ptr,  # (4,) fp32
+        k_out_ptr,  # (kv_len, Hk, D) bf16
+        v_out_ptr,  # (kv_len, Hk, D) bf16
+        kv_len,
+        stride_cb,
+        stride_ct,
+        stride_ch,
+        stride_ot,
+        stride_oh,
+        K_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        TILE_T: tl.constexpr,
+    ):
+        """Fused single-launch paged 2b unpack -> rotated BF16 scratch (zero R^T matmul)."""
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pos0 = pid_t * TILE_T
+        offs_t = tl.arange(0, TILE_T)
+        pos = pos0 + offs_t
+        valid = pos < kv_len
+
+        blk_idx = pos // BLOCK_SIZE
+        blk_off = pos - blk_idx * BLOCK_SIZE
+        phys_blk = tl.load(block_table_ptr + blk_idx, mask=valid, other=0).to(tl.int64)
+        tile_base = kv_cache_ptr + phys_blk[:, None] * stride_cb + blk_off[:, None] * stride_ct + pid_h * stride_ch
+        sc_base = kv_cache_ptr + phys_blk * stride_cb + blk_off * stride_ct + pid_h * stride_ch
+
+        PACK_D: tl.constexpr = HEAD_DIM // 4
+        offs_p = tl.arange(0, PACK_D)
+
+        c0 = tl.load(cb_k_ptr + 0); c1 = tl.load(cb_k_ptr + 1)
+        c2 = tl.load(cb_k_ptr + 2); c3 = tl.load(cb_k_ptr + 3)
+        kb = tl.load(tile_base + K_OFF + offs_p[None, :], mask=valid[:, None], other=0).to(tl.uint32)
+        k_sc = tl.load((sc_base + KSC_OFF).to(tl.pointer_type(tl.float16)), mask=valid, other=0.0).to(tl.float32)[:, None]
+        ko = k_out_ptr + pos[:, None] * stride_ot + pid_h * stride_oh
+        for i in tl.static_range(4):
+            ci = (kb >> (i * 2)) & 3
+            vi = tl.where(ci == 0, c0, tl.where(ci == 1, c1, tl.where(ci == 2, c2, c3))) * k_sc
+            tl.store(ko + offs_p[None, :] * 4 + i, vi.to(tl.bfloat16), mask=valid[:, None])
+
+        vc0 = tl.load(cb_v_ptr + 0); vc1 = tl.load(cb_v_ptr + 1)
+        vc2 = tl.load(cb_v_ptr + 2); vc3 = tl.load(cb_v_ptr + 3)
+        vb = tl.load(tile_base + V_OFF + offs_p[None, :], mask=valid[:, None], other=0).to(tl.uint32)
+        v_sc = tl.load((sc_base + VSC_OFF).to(tl.pointer_type(tl.float16)), mask=valid, other=0.0).to(tl.float32)[:, None]
+        vo = v_out_ptr + pos[:, None] * stride_ot + pid_h * stride_oh
+        for i in tl.static_range(4):
+            ci = (vb >> (i * 2)) & 3
+            vi = tl.where(ci == 0, vc0, tl.where(ci == 1, vc1, tl.where(ci == 2, vc2, vc3))) * v_sc
+            tl.store(vo + offs_p[None, :] * 4 + i, vi.to(tl.bfloat16), mask=valid[:, None])
+
+    @triton.jit
+    def _manifold_unpack_paged_4b_kernel(
+        kv_cache_ptr,
+        block_table_ptr,
+        cb_k_ptr,  # (16,) fp32
+        cb_v_ptr,  # (16,) fp32
+        k_out_ptr,
+        v_out_ptr,
+        kv_len,
+        stride_cb,
+        stride_ct,
+        stride_ch,
+        stride_ot,
+        stride_oh,
+        K_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        TILE_T: tl.constexpr,
+    ):
+        """Fused single-launch paged 4b unpack -> rotated BF16 scratch."""
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pos0 = pid_t * TILE_T
+        offs_t = tl.arange(0, TILE_T)
+        pos = pos0 + offs_t
+        valid = pos < kv_len
+
+        blk_idx = pos // BLOCK_SIZE
+        blk_off = pos - blk_idx * BLOCK_SIZE
+        phys_blk = tl.load(block_table_ptr + blk_idx, mask=valid, other=0).to(tl.int64)
+        tile_base = kv_cache_ptr + phys_blk[:, None] * stride_cb + blk_off[:, None] * stride_ct + pid_h * stride_ch
+        sc_base = kv_cache_ptr + phys_blk * stride_cb + blk_off * stride_ct + pid_h * stride_ch
+
+        PACK_D: tl.constexpr = HEAD_DIM // 2
+        offs_p = tl.arange(0, PACK_D)
+
+        kb = tl.load(tile_base + K_OFF + offs_p[None, :], mask=valid[:, None], other=0).to(tl.int32)
+        k_sc = tl.load((sc_base + KSC_OFF).to(tl.pointer_type(tl.float16)), mask=valid, other=0.0).to(tl.float32)[:, None]
+        ko = k_out_ptr + pos[:, None] * stride_ot + pid_h * stride_oh
+        tl.store(ko + offs_p[None, :] * 2 + 0, (tl.load(cb_k_ptr + (kb & 0x0F)) * k_sc).to(tl.bfloat16), mask=valid[:, None])
+        tl.store(ko + offs_p[None, :] * 2 + 1, (tl.load(cb_k_ptr + ((kb >> 4) & 0x0F)) * k_sc).to(tl.bfloat16), mask=valid[:, None])
+
+        vb = tl.load(tile_base + V_OFF + offs_p[None, :], mask=valid[:, None], other=0).to(tl.int32)
+        v_sc = tl.load((sc_base + VSC_OFF).to(tl.pointer_type(tl.float16)), mask=valid, other=0.0).to(tl.float32)[:, None]
+        vo = v_out_ptr + pos[:, None] * stride_ot + pid_h * stride_oh
+        tl.store(vo + offs_p[None, :] * 2 + 0, (tl.load(cb_v_ptr + (vb & 0x0F)) * v_sc).to(tl.bfloat16), mask=valid[:, None])
+        tl.store(vo + offs_p[None, :] * 2 + 1, (tl.load(cb_v_ptr + ((vb >> 4) & 0x0F)) * v_sc).to(tl.bfloat16), mask=valid[:, None])
+
+    @triton.jit
+    def _manifold_unpack_paged_5b_kernel(
+        kv_cache_ptr,
+        block_table_ptr,
+        cb_pos_ptr,  # (16,) fp32 positive magnitudes
+        k_out_ptr,
+        v_out_ptr,
+        kv_len,
+        stride_cb,
+        stride_ct,
+        stride_ch,
+        stride_ot,
+        stride_oh,
+        K_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        TILE_T: tl.constexpr,
+    ):
+        """Fused single-launch paged 4+1 bit-sliced 5b unpack -> rotated BF16 scratch."""
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pos0 = pid_t * TILE_T
+        offs_t = tl.arange(0, TILE_T)
+        pos = pos0 + offs_t
+        valid = pos < kv_len
+
+        blk_idx = pos // BLOCK_SIZE
+        blk_off = pos - blk_idx * BLOCK_SIZE
+        phys_blk = tl.load(block_table_ptr + blk_idx, mask=valid, other=0).to(tl.int64)
+        tile_base = kv_cache_ptr + phys_blk[:, None] * stride_cb + blk_off[:, None] * stride_ct + pid_h * stride_ch
+        sc_base = kv_cache_ptr + phys_blk * stride_cb + blk_off * stride_ct + pid_h * stride_ch
+
+        HALF_D: tl.constexpr = HEAD_DIM // 2
+        offs_p = tl.arange(0, HALF_D)
+        sgn_byte_idx = offs_p >> 2
+        sgn_bit0 = (offs_p & 3) * 2
+        sgn_bit1 = sgn_bit0 + 1
+
+        kb = tl.load(tile_base + K_OFF + offs_p[None, :], mask=valid[:, None], other=0).to(tl.int32)
+        ksb = tl.load(tile_base + K_OFF + HALF_D + sgn_byte_idx[None, :], mask=valid[:, None], other=0).to(tl.int32)
+        k_sc = tl.load((sc_base + KSC_OFF).to(tl.pointer_type(tl.float16)), mask=valid, other=0.0).to(tl.float32)[:, None]
+        km0 = tl.load(cb_pos_ptr + (kb & 0x0F))
+        km1 = tl.load(cb_pos_ptr + ((kb >> 4) & 0x0F))
+        kv0 = tl.where(((ksb >> sgn_bit0[None, :]) & 1) != 0, -km0, km0) * k_sc
+        kv1 = tl.where(((ksb >> sgn_bit1[None, :]) & 1) != 0, -km1, km1) * k_sc
+        ko = k_out_ptr + pos[:, None] * stride_ot + pid_h * stride_oh
+        tl.store(ko + offs_p[None, :] * 2 + 0, kv0.to(tl.bfloat16), mask=valid[:, None])
+        tl.store(ko + offs_p[None, :] * 2 + 1, kv1.to(tl.bfloat16), mask=valid[:, None])
+
+        vb = tl.load(tile_base + V_OFF + offs_p[None, :], mask=valid[:, None], other=0).to(tl.int32)
+        vsb = tl.load(tile_base + V_OFF + HALF_D + sgn_byte_idx[None, :], mask=valid[:, None], other=0).to(tl.int32)
+        v_sc = tl.load((sc_base + VSC_OFF).to(tl.pointer_type(tl.float16)), mask=valid, other=0.0).to(tl.float32)[:, None]
+        vm0 = tl.load(cb_pos_ptr + (vb & 0x0F))
+        vm1 = tl.load(cb_pos_ptr + ((vb >> 4) & 0x0F))
+        vv0 = tl.where(((vsb >> sgn_bit0[None, :]) & 1) != 0, -vm0, vm0) * v_sc
+        vv1 = tl.where(((vsb >> sgn_bit1[None, :]) & 1) != 0, -vm1, vm1) * v_sc
+        vo = v_out_ptr + pos[:, None] * stride_ot + pid_h * stride_oh
+        tl.store(vo + offs_p[None, :] * 2 + 0, vv0.to(tl.bfloat16), mask=valid[:, None])
+        tl.store(vo + offs_p[None, :] * 2 + 1, vv1.to(tl.bfloat16), mask=valid[:, None])
 
 
 def _to_fp16_bytes(t: torch.Tensor) -> torch.Tensor:
@@ -399,13 +548,15 @@ def manifold_store(
 
     on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
     if HAVE_TRITON and on_gpu and (D & (D - 1)) == 0 and preset.k_bits == preset.v_bits:
-        cb, thr = get_lloyd_max_codebook(preset.k_bits, key.device)
         offs = slot_offsets(D, preset)
         if preset.k_bits == 2:
+            cb, thr = get_lloyd_max_codebook(2, key.device)
             kernel = _manifold_store_2b_kernel
         elif preset.k_bits == 4:
+            cb, thr = get_lloyd_max_codebook(4, key.device)
             kernel = _manifold_store_4b_kernel
         else:
+            cb, thr = get_lloyd_max_5b_pos(key.device)
             kernel = _manifold_store_5b_kernel
         kernel[(N, Hk)](
             k_rot,
@@ -503,3 +654,56 @@ def manifold_dequant_kv(
         ks.append(kb)
         vs.append(vb)
     return ks, vs
+
+
+def manifold_unpack_paged_to_bf16(
+    kv_cache: torch.Tensor,  # (num_blocks, block_size, Hk, slot_size) uint8
+    block_table_row: torch.Tensor,  # (max_num_blocks,) int32
+    kv_len: int,
+    head_dim: int,
+    preset: ManifoldPreset,
+    k_out: torch.Tensor,  # (kv_len, Hk, D) bfloat16
+    v_out: torch.Tensor,  # (kv_len, Hk, D) bfloat16
+) -> None:
+    """Single-launch fused Triton unpack of paged ManifoldKV -> rotated BF16 scratch."""
+    Hk = kv_cache.shape[2]
+    block_size = kv_cache.shape[1]
+    offs = slot_offsets(head_dim, preset)
+    bt = block_table_row.to(torch.int32).contiguous()
+    tile_t = 64
+    grid = ((kv_len + tile_t - 1) // tile_t, Hk)
+    if preset.k_bits == 2:
+        cb_k, _ = get_lloyd_max_codebook(2, kv_cache.device)
+        cb_v, _ = get_lloyd_max_codebook(2, kv_cache.device)
+        _manifold_unpack_paged_2b_kernel[grid](
+            kv_cache, bt, cb_k, cb_v, k_out, v_out, kv_len,
+            kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(2),
+            k_out.stride(0), k_out.stride(1),
+            K_OFF=offs["k_codes"][0], KSC_OFF=offs["k_sc"][0],
+            V_OFF=offs["v_codes"][0], VSC_OFF=offs["v_sc"][0],
+            BLOCK_SIZE=block_size, HEAD_DIM=head_dim, TILE_T=tile_t,
+            num_warps=4,
+        )
+    elif preset.k_bits == 4:
+        cb_k, _ = get_lloyd_max_codebook(4, kv_cache.device)
+        cb_v, _ = get_lloyd_max_codebook(4, kv_cache.device)
+        _manifold_unpack_paged_4b_kernel[grid](
+            kv_cache, bt, cb_k, cb_v, k_out, v_out, kv_len,
+            kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(2),
+            k_out.stride(0), k_out.stride(1),
+            K_OFF=offs["k_codes"][0], KSC_OFF=offs["k_sc"][0],
+            V_OFF=offs["v_codes"][0], VSC_OFF=offs["v_sc"][0],
+            BLOCK_SIZE=block_size, HEAD_DIM=head_dim, TILE_T=tile_t,
+            num_warps=4,
+        )
+    else:
+        cb_pos, _ = get_lloyd_max_5b_pos(kv_cache.device)
+        _manifold_unpack_paged_5b_kernel[grid](
+            kv_cache, bt, cb_pos, k_out, v_out, kv_len,
+            kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(2),
+            k_out.stride(0), k_out.stride(1),
+            K_OFF=offs["k_codes"][0], KSC_OFF=offs["k_sc"][0],
+            V_OFF=offs["v_codes"][0], VSC_OFF=offs["v_sc"][0],
+            BLOCK_SIZE=block_size, HEAD_DIM=head_dim, TILE_T=tile_t,
+            num_warps=4,
+        )
