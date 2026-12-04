@@ -211,13 +211,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         block_size = kv_cache.shape[1]
         sw = self.sliding_window if (self.sliding_window is not None and self.sliding_window > 0) else 0
 
-        q_chunk = 256
-        # Tile KV in multiples of block_size (~1024 tokens)
-        kv_chunk_blks = max(1, 1024 // block_size)
+        q_chunk = 1024
+        # Tile KV in multiples of block_size (~8192 tokens) in BF16/FP16 XMX/TensorCore
+        kv_chunk_blks = max(1, 8192 // block_size)
         kv_chunk = kv_chunk_blks * block_size
 
+        work_dtype = torch.bfloat16 if qr.device.type in ("cuda", "xpu") else torch.float32
         # Reshape Q as (Hk, G, q_len, D) to avoid GQA repeat_interleave on K/V
-        q_grouped = qr.transpose(0, 1).view(Hk, G, q_len, D)
+        q_grouped = qr.to(work_dtype).transpose(0, 1).view(Hk, G, q_len, D)
         out = torch.empty((Hk, G, q_len, D), device=device, dtype=torch.float32)
 
         sink_base = (
@@ -253,8 +254,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 if sw > 0 and (ke - 1) < (kv_len - q_len + qs - sw + 1):
                     continue
                 if k_source is not None:
-                    kc = k_source[ks:ke].float()  # (kc_len, Hk, D)
-                    vc = v_source[ks:ke].float()
+                    kc = k_source[ks:ke].to(work_dtype)  # (kc_len, Hk, D)
+                    vc = v_source[ks:ke].to(work_dtype)
                 else:
                     b0 = ks // block_size
                     b1 = (ke + block_size - 1) // block_size
@@ -262,15 +263,16 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     raw = kv_cache[blks].reshape((b1 - b0) * block_size, Hk, kv_cache.shape[3])
                     off0 = ks - b0 * block_size
                     raw = raw[off0 : off0 + (ke - ks)]
-                    kc, vc = manifold_dequant_slots(raw, D, R, self.preset, out_dtype=torch.float32)
+                    kc, vc = manifold_dequant_slots(raw, D, R, self.preset, out_dtype=work_dtype)
 
                 # kc, vc: (kc_len, Hk, D) -> (Hk, kc_len, D)
-                kc_t = kc.transpose(0, 1)
-                vc_t = vc.transpose(0, 1)
+                kc_t = kc.transpose(0, 1).contiguous()
+                vc_t = vc.transpose(0, 1).contiguous()
 
-                # Grouped matmul: (Hk, G*qc_len, D) @ (Hk, D, kc_len) -> (Hk, G, qc_len, kc_len)
+                # Grouped XMX/TensorCore matmul: (Hk, G*qc_len, D) @ (Hk, D, kc_len) -> fp32 logits
                 logits = (
                     torch.bmm(qc.reshape(Hk, G * qc_len, D), kc_t.transpose(1, 2))
+                    .float()
                     .view(Hk, G, qc_len, ke - ks)
                     * self.scale
                 )
@@ -293,7 +295,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     torch.zeros_like(logits),
                 )
                 l_i = l_i * alpha + p.sum(dim=-1)
-                pv = torch.bmm(p.reshape(Hk, G * qc_len, ke - ks), vc_t).view(Hk, G, qc_len, D)
+                pv = torch.bmm(p.to(work_dtype).reshape(Hk, G * qc_len, ke - ks), vc_t).float().view(Hk, G, qc_len, D)
                 acc = acc * alpha.unsqueeze(-1) + pv
                 m_i = m_new
 

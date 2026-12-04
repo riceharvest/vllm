@@ -38,7 +38,9 @@ def _choose_num_splits(B: int, Hk: int, max_seq_len: int) -> int:
         return 8 if B * Hk <= 32 else 4
     if max_seq_len < 4096:
         return 16 if B * Hk <= 32 else 8
-    return 32 if B * Hk <= 64 else 16
+    if max_seq_len < 65536:
+        return 32 if B * Hk <= 64 else 16
+    return 64 if B * Hk <= 64 else 32
 
 
 if HAVE_TRITON:
@@ -137,7 +139,7 @@ if HAVE_TRITON:
 
             blk_idx = pos0 // BLOCK_SIZE
             blk_off0 = pos0 - blk_idx * BLOCK_SIZE
-            phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx)
+            phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx).to(tl.int64)
             tile_base = (
                 kv_cache_ptr
                 + phys_blk * stride_cb
@@ -296,7 +298,7 @@ if HAVE_TRITON:
 
             blk_idx = pos0 // BLOCK_SIZE
             blk_off0 = pos0 - blk_idx * BLOCK_SIZE
-            phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx)
+            phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx).to(tl.int64)
             tile_base = (
                 kv_cache_ptr
                 + phys_blk * stride_cb
@@ -447,7 +449,7 @@ if HAVE_TRITON:
 
             blk_idx = pos0 // BLOCK_SIZE
             blk_off0 = pos0 - blk_idx * BLOCK_SIZE
-            phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx)
+            phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx).to(tl.int64)
             tile_base = (
                 kv_cache_ptr
                 + phys_blk * stride_cb
