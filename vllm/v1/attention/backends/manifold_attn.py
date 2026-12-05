@@ -5,7 +5,9 @@
 Supports three fused packed KV-cache dtypes (all with FP16 per-token scales,
 exact symmetric Lloyd-Max codebooks, Randomized Hadamard Transform, and
 Bussgang unbiased K and V rescaling):
-  - ``manifold_2b2b``      (7.53x at D=128, 7.76x at D=256)
+  - ``manifold_2b2b``      (7.53x at D=128, 7.76x at D=256; experimental 2-bit:
+                           no DC mean, sign-bit gate, or channel weighting, so
+                           dense models can degrade sharply vs 4b4b/5b5b_fp16)
   - ``manifold_4b4b``      (3.88x at D=128, 3.94x at D=256)
   - ``manifold_5b5b_fp16`` (3.12x at D=128, 3.16x at D=256)
 
@@ -131,13 +133,20 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
     def supports_sliding_window(cls) -> bool:
         return True
 
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return False
+
 
 class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
     """Metadata builder for ManifoldKV.
 
-    Keeps FULL_AND_PIECEWISE for pure decode, and drops speculative-verify
-    batches to UNIFORM_SINGLE_TOKEN_DECODE (PIECEWISE) so graph capture never
-    bakes a dummy ``seq_len == q_len`` first-chunk branch into verify replays.
+    Keeps FULL_AND_PIECEWISE when no speculative config is active, and drops
+    speculative-verify batches to UNIFORM_SINGLE_TOKEN_DECODE (PIECEWISE) so
+    graph capture never bakes a dummy ``seq_len == q_len`` first-chunk branch.
+    Pre-allocates the single-layer BF16 continuation scratch buffer at init
+    (requires ``4 * Hk * D * max_model_len`` bytes of headroom, e.g. 1 GiB at
+    262K for Qwen3.8-27B).
     """
 
     @classmethod
@@ -151,9 +160,23 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         return cls._cudagraph_support
 
     def _reserve_workspace(self) -> None:
-        # ManifoldKV uses its own per-call decode partials and single-layer BF16
-        # scratch buffer rather than TurboQuant's large fp16 continuation buffer.
-        return
+        # Pre-allocate single-layer BF16 continuation scratch at init so it is
+        # never lazily allocated mid-request after workspace lock.
+        sched_cfg = self.vllm_config.scheduler_config
+        model_cfg = self.vllm_config.model_config
+        if (
+            sched_cfg.enable_chunked_prefill
+            and sched_cfg.max_num_batched_tokens > 16
+            and model_cfg.max_model_len > 0
+        ):
+            bs = self.kv_cache_spec.block_size
+            alloc_len = ((model_cfg.max_model_len + bs - 1) // bs) * bs
+            _get_scratch_kv(
+                self.device,
+                alloc_len,
+                self.kv_cache_spec.num_kv_heads,
+                self.kv_cache_spec.head_size,
+            )
 
 
 class ManifoldAttentionImpl(TurboQuantAttentionImpl):
@@ -194,6 +217,11 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         self.num_kv_groups = num_heads // self.num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.preset = get_manifold_preset(kv_cache_dtype)
+        if self.preset.k_bits == 2:
+            logger.warning_once(
+                "manifold_2b2b is experimental without full-v2 DC/gate/channel-weighting "
+                "protections; dense models may show high PPL degradation vs 4b4b/5b5b_fp16."
+            )
         self.sliding_window = sliding_window
         self.sinks = kwargs.get("sinks")
         self.fa_version = get_flash_attn_version(head_size=head_size)
@@ -323,6 +351,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 kc, vc = manifold_dequant_slots(raw, D, R, self.preset, out_dtype=work_dtype)
 
             kc_t = kc.transpose(0, 1).contiguous()
+            kc_t_f32 = kc_t.float().transpose(1, 2).contiguous()
             vc_t = vc.transpose(0, 1).contiguous()
             k_pos = torch.arange(ks, ke, device=device)
 
@@ -337,7 +366,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 q_pos = q_pos_all[qs:qe]
 
                 logits = (
-                    torch.bmm(qc.float().reshape(Hk, G * qc_len, D), kc_t.float().transpose(1, 2))
+                    torch.bmm(qc.float().reshape(Hk, G * qc_len, D), kc_t_f32)
                     .view(Hk, G, qc_len, ke - ks)
                     * self.scale
                 )
@@ -445,7 +474,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
 
             if self.sinks is None and (sw is None or sw <= 0) and q_len == kv_len:
                 logger.warning_once(
-                    "ManifoldKV first-chunk prefill falling back to PyTorch SDPA (fa_version=%s).",
+                    "ManifoldKV using per-request PyTorch SDPA for first-chunk rows (fa_version=%s).",
                     self.fa_version,
                 )
                 qr = query[s:e].transpose(0, 1).unsqueeze(0)  # (1, Hq, q_len, D)

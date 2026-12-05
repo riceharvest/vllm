@@ -378,7 +378,7 @@ def test_streaming_prefill_multi_tile_long_context(preset_name: str, sliding_win
     dev = _device()
     torch.manual_seed(77)
     Hq, Hk, D, block_size = 8, 2, 128, 16
-    cached_len, cont_len = 2304, 16  # 144 blocks -> 3 KV tiles (1024 + 1024 + 272)
+    cached_len, cont_len = 2304, 16  # 144 blocks -> verify kernel on GPU (q_len=16)
     total_len = cached_len + cont_len
     n_blks = (total_len + block_size - 1) // block_size
     sinks = torch.randn((Hq,), device=dev, dtype=torch.float32) * 0.5
@@ -446,7 +446,7 @@ def test_streaming_multi_tile_online_softmax_rescaling(preset_name: str):
     torch.manual_seed(314)
     Hq, Hk, D, block_size = 8, 2, 128, 16
     cached_len, q_len = 288, 24
-    total_len = cached_len + q_len  # 312 tokens -> 5 KV tiles at kv_chunk_tokens=64
+    total_len = cached_len + q_len  # 312 tokens (SWA=96 exercises 2 KV tiles at kv_chunk_tokens=64)
     n_blks = (total_len + block_size - 1) // block_size
     sinks = torch.randn((Hq,), device=dev, dtype=torch.float32) * 0.5
     sw = 96
@@ -551,6 +551,16 @@ def test_async_spec_verify_uses_device_seq_len_and_piecewise_cg():
         )
         == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
+    from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+
+    comp_cfg = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE)
+    cg_mode = comp_cfg.resolve_cudagraph_mode_and_sizes(
+        min_cg_support=AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE,
+        min_cg_attn_backend="MANIFOLD_KV",
+        uniform_decode_query_len=5,
+        piecewise_capture_available=True,
+    )
+    assert not cg_mode.has_full_cudagraphs()
 
     dev = _device()
     torch.manual_seed(55)
@@ -595,9 +605,19 @@ def test_async_spec_verify_uses_device_seq_len_and_piecewise_cg():
 
 
 @pytest.mark.parametrize("head_dim", [128, 256])
-def test_continuation_prefill_large_q_scratch_fa_or_streaming(head_dim: int):
+def test_continuation_prefill_large_q_scratch_fa_or_streaming(head_dim: int, monkeypatch: pytest.MonkeyPatch):
     """Exercise q_len >= 17 continuation prefill (scratch-FA on XPU/SM80+, streaming on SM75)."""
+    import vllm.v1.attention.backends.manifold_attn as ma_mod
     from vllm.v1.attention.backends.manifold_attn import ManifoldAttentionImpl
+
+    called = {"unpack": 0}
+    orig_unpack = ma_mod.manifold_unpack_paged_to_bf16
+
+    def _spy_unpack(*args, **kwargs):
+        called["unpack"] += 1
+        return orig_unpack(*args, **kwargs)
+
+    monkeypatch.setattr(ma_mod, "manifold_unpack_paged_to_bf16", _spy_unpack)
 
     dev = _device()
     torch.manual_seed(88)
@@ -626,6 +646,8 @@ def test_continuation_prefill_large_q_scratch_fa_or_streaming(head_dim: int):
         q, k_all[cached_len:], v_all[cached_len:], kv_cache, meta,
         layer._tq_Pi, layer._tq_centroids, layer._tq_PiT, layer,
     )
+    if impl.fa_version is not None:
+        assert called["unpack"] == 1, "Expected scratch-FA manifold_unpack_paged_to_bf16 path"
     ks, vs = manifold_dequant_kv(
         kv_cache, meta.block_table, meta.seq_lens, head_dim, layer._tq_Pi,
         get_manifold_preset("manifold_5b5b_fp16"), out_dtype=torch.float32,

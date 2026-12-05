@@ -8,7 +8,7 @@ Key design:
     folds `M = Q_LEN * NUM_KV_GROUPS` into `BLOCK_M = 16` tiles across `grid_m` so `tl.dot` always lowers
     to hardware XMX DPAS / TensorCore instructions without GRF spilling, loading each KV tile ONCE per M-tile.
   - **4+1 sign-magnitude bit-sliced 5-bit kernel**: 2 coalesced loads (`mag4` + `sgn1`), 16-entry positive
-    LUT + sign flip, and only 2 `tl.dot` calls per tile (matching 4b4b speed at 5-bit FP8-beating quality).
+    LUT + sign flip, and only 2 `tl.dot` calls per tile (matching 4b4b speed at 5-bit near-FP8 quality).
   - **Xe2/CUDA tiling**: `TILE_T = 16`, `num_warps = 4`, `grf_mode="256"` on XPU.
 """
 from __future__ import annotations
