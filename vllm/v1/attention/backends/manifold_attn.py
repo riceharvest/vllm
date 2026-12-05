@@ -122,6 +122,10 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
     def supports_sink(cls) -> bool:
         return True
 
+    @classmethod
+    def supports_sliding_window(cls) -> bool:
+        return True
+
 
 class ManifoldAttentionImpl(TurboQuantAttentionImpl):
     """ManifoldKV attention implementation (RHT + Lloyd-Max + unbiased V)."""
@@ -369,6 +373,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         # prefill (no cached prefix / continuation requests mixed in).
         if (
             _HAS_FLASH_ATTN
+            and self.fa_version is not None
             and self.sinks is None
             and (self.sliding_window is None or self.sliding_window <= 0)
             and all_first_chunk
@@ -394,7 +399,11 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             and self.preset.k_bits == self.preset.v_bits
             and (kv_cache.shape[1] % 16 == 0)
         )
-        has_fa_varlen = is_flash_attn_varlen_func_available() and flash_attn_varlen_func is not None
+        has_fa_varlen = (
+            self.fa_version is not None
+            and is_flash_attn_varlen_func_available()
+            and flash_attn_varlen_func is not None
+        )
 
         for r in range(num_reqs):
             s, e = qsl[r], qsl[r + 1]
