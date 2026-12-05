@@ -711,7 +711,8 @@ def test_mixed_decode_and_prefill_forward():
     kv_cache_vllm = kv_cache.transpose(1, 2)
     impl.do_kv_cache_update(layer, k_all, v_all, kv_cache_vllm, slot_mapping)
     out = impl.forward(layer, q_all, k_all, v_all, kv_cache_vllm, meta)
-    assert out.shape == (5, Hq, D)
+    assert out.shape == (5, Hq * D)
+    out = out.view(5, Hq, D)
     assert torch.isfinite(out).all()
 
     ks, vs = manifold_dequant_kv(
