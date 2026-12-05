@@ -708,7 +708,9 @@ def test_mixed_decode_and_prefill_forward():
         query_start_loc_cpu=torch.tensor([0, 1, 5], dtype=torch.int32),
         seq_lens_cpu=torch.tensor([21, 28], dtype=torch.int32),
     )
-    out = impl.forward(layer, q_all, k_all, v_all, kv_cache, meta)
+    kv_cache_vllm = kv_cache.transpose(1, 2)
+    impl.do_kv_cache_update(layer, k_all, v_all, kv_cache_vllm, slot_mapping)
+    out = impl.forward(layer, q_all, k_all, v_all, kv_cache_vllm, meta)
     assert out.shape == (5, Hq, D)
     assert torch.isfinite(out).all()
 
