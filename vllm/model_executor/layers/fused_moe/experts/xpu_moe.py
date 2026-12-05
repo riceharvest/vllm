@@ -186,7 +186,9 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             self._layer.expert_map,
         )
         assert self.fused_moe_impl is not None
-        if not is_weights_pre_processed():
+        if not is_weights_pre_processed() and hasattr(
+            self.fused_moe_impl, "prepack_weights"
+        ):
             self.fused_moe_impl.prepack_weights()
 
     def apply(

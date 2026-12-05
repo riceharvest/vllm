@@ -232,10 +232,15 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
                         f"{prefix!r}; expected FP8 or NVFP4"
                     )
                 return Qwen4ExpPLEUnquantizedEmbeddingMethod()
-        if (
-            isinstance(quant_config, CompressedTensorsConfig)
-            and quant_config.get_scheme_dict(None, layer_name=prefix) is None
-        ):
+        if isinstance(quant_config, CompressedTensorsConfig):
+            scheme_dict = quant_config.get_scheme_dict(
+                None, layer_name=prefix
+            ) or quant_config.get_scheme_dict(None, layer_name=f"{prefix}.shard_0")
+            if scheme_dict is None:
+                return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+            w_cfg = scheme_dict.get("weights")
+            if getattr(w_cfg, "num_bits", None) == 8 and getattr(w_cfg, "group_size", None) == 32:
+                return Qwen4ExpPLEMxfp8EmbeddingMethod()
             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
         if (
             isinstance(quant_config, INCConfig)
@@ -421,6 +426,65 @@ class Qwen4ExpPLEFp8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         if weight_scale.device != embeddings.device:
             raise RuntimeError("FP8 PLE embedding scale must be on the output device")
         return embeddings.to(output_dtype) * weight_scale.to(output_dtype)
+
+
+_MXFP8_BLOCK_SIZE = 32
+
+
+class Qwen4ExpPLEMxfp8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
+    """MXFP8 PLE embedding: FP8 E4M3 rows + per-32-element E8M0 uint8 scales."""
+
+    def create_weights(
+        self,
+        layer: Qwen4ExpPLEEmbedding,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        if input_size_per_partition % _MXFP8_BLOCK_SIZE:
+            raise ValueError(
+                "MXFP8 PLE embedding dimension must be divisible by "
+                f"{_MXFP8_BLOCK_SIZE}, got {input_size_per_partition}"
+            )
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        num_rows = sum(output_partition_sizes)
+        for name, width, dtype in (
+            ("weight", input_size_per_partition, torch.float8_e4m3fn),
+            ("weight_scale", input_size_per_partition // _MXFP8_BLOCK_SIZE, torch.uint8),
+        ):
+            data = layer.allocate_embedding_weight(num_rows, width, dtype)
+            parameter = ModelWeightParameter(
+                data=data,
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            layer.register_embedding_weight(name, parameter, data)
+
+    @staticmethod
+    def decode_rows(
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        # E8M0 exponent bias is 127.
+        scales = (weight_scale.to(torch.int32) - 127).to(torch.float32).exp2()
+        vals = weight.to(torch.float32).view(*weight.shape[:-1], -1, _MXFP8_BLOCK_SIZE)
+        decoded = (vals * scales.unsqueeze(-1)).reshape(output.shape)
+        output.copy_(decoded.to(output.dtype))
+
+    def dequantize(
+        self,
+        layer: nn.Module,
+        embeddings: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        del layer
+        return embeddings.to(output_dtype)
 
 
 # NVFP4 packs two E2M1 values per byte and shares one E4M3 scale per block.

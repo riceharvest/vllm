@@ -1711,8 +1711,8 @@ class Engram(nn.Module):
     training kernel).
     """
 
-    _prefetch_stream: torch.cuda.Stream | None = None
-    _prefetch_done: torch.cuda.Event | None = None
+    _prefetch_stream: "torch.cuda.Stream | None" = None
+    _prefetch_done: "torch.cuda.Event | None" = None
     _batch: EngramBatch | None = None
     # A model's own TP all-gather of a 2-D tensor's last dimension for the
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP

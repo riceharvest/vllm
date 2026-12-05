@@ -530,6 +530,21 @@ class HFConfigParser(ConfigParserBase):
                     config_class.model_type = model_type
                 # Now that it is registered, it is not considered remote code anymore
                 trust_remote_code = False
+            elif model_type in ("qwen4_moe", "qwen4_moe_text"):
+                from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+
+                class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+                    model_type = "qwen4_moe_text"
+
+                class Qwen4MoeConfig(Qwen4ExpConfig):
+                    model_type = "qwen4_moe"
+                    sub_configs = {
+                        **Qwen4ExpConfig.sub_configs,
+                        "text_config": Qwen4MoeTextConfig,
+                    }
+
+                AutoConfig.register("qwen4_moe", Qwen4MoeConfig, exist_ok=True)
+                AutoConfig.register("qwen4_moe_text", Qwen4MoeTextConfig, exist_ok=True)
             try:
                 kwargs = _maybe_update_auto_config_kwargs(kwargs, model_type=model_type)
                 config = AutoConfig.from_pretrained(
