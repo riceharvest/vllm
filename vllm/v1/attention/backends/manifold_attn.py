@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ManifoldKV attention backend for vLLM v1.
 
-Supports two fused packed KV-cache dtypes (both with FP16 per-token scales,
+Supports three fused packed KV-cache dtypes (all with FP16 per-token scales,
 exact symmetric Lloyd-Max codebooks, Randomized Hadamard Transform, and
-unbiased V rescaling):
+Bussgang unbiased K and V rescaling):
   - ``manifold_2b2b``      (7.53x at D=128, 7.76x at D=256)
+  - ``manifold_4b4b``      (3.88x at D=128, 3.94x at D=256)
   - ``manifold_5b5b_fp16`` (3.12x at D=128, 3.16x at D=256)
 
 Works across modern GQA geometries (Qwen3.8-27B / Qwen3.8-Flash-Next D=256,

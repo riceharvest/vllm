@@ -16,6 +16,7 @@ from vllm.v1.attention.ops.manifold.format import (
 )
 from vllm.v1.attention.ops.manifold.triton_decode import (
     manifold_paged_decode_attention,
+    manifold_paged_verify_attention,
 )
 from vllm.v1.attention.ops.manifold.triton_store import (
     manifold_dequant_kv,
@@ -33,6 +34,7 @@ __all__ = [
     "manifold_dequant_kv",
     "manifold_dequant_slots",
     "manifold_paged_decode_attention",
+    "manifold_paged_verify_attention",
     "manifold_store",
     "pack_bits",
     "slot_offsets",

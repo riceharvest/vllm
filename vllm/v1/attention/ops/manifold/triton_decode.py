@@ -663,6 +663,7 @@ def _launch_splitk(
         SLIDING_WINDOW=sw,
         TILE_T=tile_t,
         num_warps=n_warps,
+        **({"grf_mode": "256"} if is_xpu else {}),
     )
 
     if sinks is not None:

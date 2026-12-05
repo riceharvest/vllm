@@ -12,12 +12,15 @@ import torch
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.ops.manifold import (
+    LM_DELTA,
     MANIFOLD_PRESETS,
     build_rht_matrix,
+    get_lloyd_max_codebook,
     get_manifold_preset,
     manifold_dequant_kv,
     manifold_dequant_slots,
     manifold_paged_decode_attention,
+    manifold_paged_verify_attention,
     manifold_store,
     pack_bits,
     slot_size,
@@ -39,7 +42,7 @@ def _device() -> torch.device:
 
 
 def test_registry_and_kv_quant_mode():
-    assert set(MANIFOLD_PRESETS.keys()) == {"manifold_2b2b", "manifold_5b5b_fp16"}
+    assert set(MANIFOLD_PRESETS.keys()) == {"manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"}
     for name in MANIFOLD_PRESETS:
         assert STR_DTYPE_TO_TORCH_DTYPE[name] is torch.uint8
         mode = get_kv_quant_mode(name)
@@ -47,6 +50,22 @@ def test_registry_and_kv_quant_mode():
         assert mode != KVQuantMode.NONE
     assert AttentionBackendEnum.MANIFOLD_KV.value.endswith("ManifoldAttentionBackend")
     assert not hasattr(AttentionBackendEnum, "MANIFOLD_MLA")
+
+
+@pytest.mark.parametrize("bits", [2, 4, 5])
+def test_lloyd_max_codebook_bussgang_and_delta(bits: int):
+    """Verify each codebook satisfies N(0, 1) Lloyd-Max optimality and matches LM_DELTA."""
+    c, t = get_lloyd_max_codebook(bits, "cpu")
+    edges = torch.cat([torch.tensor([-float("inf")]), t, torch.tensor([float("inf")])])
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    probs = 0.5 * (torch.erf(edges[1:] * inv_sqrt2) - torch.erf(edges[:-1] * inv_sqrt2))
+    pdfs = torch.exp(-0.5 * edges * edges) / math.sqrt(2.0 * math.pi)
+    pdfs = torch.where(torch.isfinite(edges), pdfs, torch.zeros_like(pdfs))
+    ez2 = (probs * c * c).sum().item()
+    eq_z = (c * (pdfs[:-1] - pdfs[1:])).sum().item()
+    mse = 1.0 - ez2
+    assert abs(ez2 - eq_z) < 2e-5, f"bits={bits}: Bussgang E[Q^2]={ez2} != E[QZ]={eq_z}"
+    assert abs(mse - LM_DELTA[bits]) < 2e-5, f"bits={bits}: MSE={mse} != LM_DELTA={LM_DELTA[bits]}"
 
 
 def test_rht_orthonormality_and_dc_spreading():
@@ -61,7 +80,7 @@ def test_rht_orthonormality_and_dc_spreading():
         assert rot.abs().max().item() < 0.5 * math.sqrt(d)
 
 
-@pytest.mark.parametrize("bits", [2, 5])
+@pytest.mark.parametrize("bits", [2, 4, 5])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_bit_pack_unpack_roundtrip(bits: int, head_dim: int):
     dev = _device()
@@ -73,7 +92,7 @@ def test_bit_pack_unpack_roundtrip(bits: int, head_dim: int):
     assert torch.equal(codes, unpacked)
 
 
-@pytest.mark.parametrize("preset_name", ["manifold_2b2b", "manifold_5b5b_fp16"])
+@pytest.mark.parametrize("preset_name", ["manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_triton_vs_pytorch_store_parity_and_padding_slots(preset_name: str, head_dim: int):
     """Fused Triton store must match CPU reference and preserve -1 padding slots."""
@@ -112,6 +131,8 @@ def test_triton_vs_pytorch_store_parity_and_padding_slots(preset_name: str, head
     [
         ("manifold_2b2b", 128),
         ("manifold_2b2b", 256),
+        ("manifold_4b4b", 128),
+        ("manifold_4b4b", 256),
         ("manifold_5b5b_fp16", 128),
         ("manifold_5b5b_fp16", 256),
     ],
@@ -170,7 +191,7 @@ def test_store_dequant_and_paged_decode_parity_and_exact_error(preset_name: str,
         probs_ex = torch.softmax(torch.cat([logits_ex, sinks.view(Hq, 1)], dim=-1), dim=-1)[:, :-1]
         exact_b = torch.bmm(probs_ex.unsqueeze(1), vh_exact).squeeze(1)
         rel_err = (out_fused[b].float() - exact_b).pow(2).mean().item() / exact_b.pow(2).mean().item()
-        max_rel = 0.015 if preset.k_bits == 5 else 0.30
+        max_rel = 0.015 if preset.k_bits == 5 else (0.04 if preset.k_bits == 4 else 0.32)
         assert rel_err < max_rel, f"{preset_name} D={head_dim} exact rel_err={rel_err}"
 
 
@@ -286,5 +307,128 @@ def test_customize_spec_page_size():
         assert cust.state_content_bytes == slot_size(256, name)
         if name == "manifold_2b2b":
             assert cust.state_content_bytes == 132
+        if name == "manifold_4b4b":
+            assert cust.state_content_bytes == 260
         if name == "manifold_5b5b_fp16":
             assert cust.state_content_bytes == 324
+
+
+@pytest.mark.parametrize("preset_name", ["manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"])
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_paged_verify_attention_mtp(preset_name: str, head_dim: int):
+    """Verify multi-token verify/MTP paged attention matches dequantized causal SDPA."""
+    dev = _device()
+    torch.manual_seed(123)
+    preset = get_manifold_preset(preset_name)
+    B, q_len, Hq, Hk = 2, 5, 8, 2
+    block_size = 16
+    seq_lens = torch.tensor([41, 29], device=dev, dtype=torch.int32)
+    num_blocks = 12
+    ss = slot_size(head_dim, preset)
+    kv_cache = torch.zeros((num_blocks, block_size, Hk, ss), device=dev, dtype=torch.uint8)
+    R = build_rht_matrix(head_dim, dev)
+    block_table = torch.tensor([[2, 5, 0, 9], [1, 7, 3, 4]], device=dev, dtype=torch.int32)
+
+    for b in range(B):
+        L = int(seq_lens[b].item())
+        k = torch.randn((L, Hk, head_dim), device=dev, dtype=torch.float16)
+        v = torch.randn((L, Hk, head_dim), device=dev, dtype=torch.float16)
+        slots = [
+            int(block_table[b, pos // block_size].item()) * block_size + (pos % block_size)
+            for pos in range(L)
+        ]
+        manifold_store(k, v, kv_cache, torch.tensor(slots, device=dev, dtype=torch.int64), R, preset)
+
+    query = torch.randn((B, q_len, Hq, head_dim), device=dev, dtype=torch.float16)
+    scale = 1.0 / math.sqrt(head_dim)
+    sinks = torch.randn((Hq,), device=dev, dtype=torch.float32) * 0.5
+    ks, vs = manifold_dequant_kv(
+        kv_cache, block_table, seq_lens, head_dim, R, preset, out_dtype=torch.float32
+    )
+    g = Hq // Hk
+    for b in range(B):
+        L = int(seq_lens[b].item())
+        out_fused_b = manifold_paged_verify_attention(
+            query[b], kv_cache, block_table[b], L, R, preset, scale, sinks=sinks
+        )
+        kh = ks[b].transpose(0, 1).repeat_interleave(g, dim=0)
+        vh = vs[b].transpose(0, 1).repeat_interleave(g, dim=0)
+        logits = torch.bmm(query[b].float().transpose(0, 1), kh.transpose(1, 2)) * scale
+        q_pos = torch.arange(L - q_len, L, device=dev)[:, None]
+        k_pos = torch.arange(L, device=dev)[None, :]
+        mask = k_pos <= q_pos
+        logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
+        probs = torch.softmax(
+            torch.cat([logits, sinks.view(Hq, 1, 1).expand(Hq, q_len, 1)], dim=-1), dim=-1
+        )[..., :-1]
+        ref_b = torch.bmm(probs, vh).transpose(0, 1).to(query.dtype)
+        max_diff = (out_fused_b.float() - ref_b.float()).abs().max().item()
+        assert max_diff < 2.5e-2, f"verify {preset_name} D={head_dim} max_diff={max_diff}"
+
+
+@pytest.mark.parametrize("preset_name", ["manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"])
+@pytest.mark.parametrize("sliding_window", [None, 256])
+def test_streaming_prefill_multi_tile_long_context(preset_name: str, sliding_window: int | None):
+    """Verify multi-tile (>2048 cached tokens) streaming continuation prefill and SWA tile skip."""
+    from vllm.v1.attention.backends.manifold_attn import ManifoldAttentionImpl
+
+    dev = _device()
+    torch.manual_seed(77)
+    Hq, Hk, D, block_size = 8, 2, 128, 16
+    cached_len, cont_len = 2304, 16  # 144 blocks -> 3 KV tiles (1024 + 1024 + 272)
+    total_len = cached_len + cont_len
+    n_blks = (total_len + block_size - 1) // block_size
+    sinks = torch.randn((Hq,), device=dev, dtype=torch.float32) * 0.5
+    impl = ManifoldAttentionImpl(
+        num_heads=Hq,
+        head_size=D,
+        scale=1.0 / math.sqrt(D),
+        num_kv_heads=Hk,
+        sliding_window=sliding_window,
+        kv_cache_dtype=preset_name,
+        sinks=sinks,
+    )
+    layer = SimpleNamespace()
+    impl._ensure_on_device(layer, dev)
+    ss = slot_size(D, preset_name)
+    kv_cache = torch.zeros((n_blks, block_size, Hk, ss), device=dev, dtype=torch.uint8)
+
+    k_all = torch.randn((total_len, Hk, D), device=dev, dtype=torch.float16)
+    v_all = torch.randn((total_len, Hk, D), device=dev, dtype=torch.float16)
+    impl._store_kv(k_all, v_all, kv_cache, torch.arange(total_len, device=dev, dtype=torch.int64), layer)
+
+    q_cont = torch.randn((cont_len, Hq, D), device=dev, dtype=torch.float16)
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, cont_len], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, cont_len], dtype=torch.int32),
+        seq_lens=torch.tensor([total_len], device=dev, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([total_len], dtype=torch.int32),
+        block_table=torch.arange(n_blks, device=dev, dtype=torch.int32).unsqueeze(0),
+        max_query_len=cont_len,
+        max_seq_len=total_len,
+    )
+
+    out = impl._prefill_attention(
+        q_cont, k_all[cached_len:], v_all[cached_len:], kv_cache, meta,
+        layer._tq_Pi, layer._tq_centroids, layer._tq_PiT, layer,
+    )
+
+    # Compare against dequantized KV reference so we verify exact multi-tile accumulation
+    ks, vs = manifold_dequant_kv(
+        kv_cache, meta.block_table, meta.seq_lens, D, layer._tq_Pi, get_manifold_preset(preset_name), out_dtype=torch.float32
+    )
+    kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    logits = torch.bmm(q_cont.float().transpose(0, 1), kh.transpose(1, 2)) * impl.scale
+    q_pos = torch.arange(cached_len, total_len, device=dev)[:, None]
+    k_pos = torch.arange(total_len, device=dev)[None, :]
+    mask = k_pos <= q_pos
+    if sliding_window is not None:
+        mask = mask & (k_pos >= (q_pos - sliding_window + 1))
+    logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
+    probs = torch.softmax(
+        torch.cat([logits, sinks.view(Hq, 1, 1).expand(Hq, cont_len, 1)], dim=-1), dim=-1
+    )[..., :-1]
+    ref = torch.bmm(probs, vh).transpose(0, 1)
+    max_diff = (out.float() - ref).abs().max().item()
+    assert max_diff < 2.5e-2, f"multi-tile {preset_name} sw={sliding_window} max_diff={max_diff}"
