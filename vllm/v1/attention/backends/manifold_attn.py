@@ -140,10 +140,15 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
     bakes a dummy ``seq_len == q_len`` first-chunk branch into verify replays.
     """
 
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: Any,
+        kv_cache_spec: AttentionSpec,
+    ) -> AttentionCGSupport:
         if getattr(vllm_config, "speculative_config", None) is not None:
-            self._cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        return cls._cudagraph_support
 
     def _reserve_workspace(self) -> None:
         # ManifoldKV uses its own per-call decode partials and single-layer BF16

@@ -539,7 +539,18 @@ def test_async_spec_verify_uses_device_seq_len_and_piecewise_cg():
     )
 
     # K1 check: builder drops to UNIFORM_SINGLE_TOKEN_DECODE when speculative_config is set
-    assert ManifoldAttentionMetadataBuilder._cudagraph_support == AttentionCGSupport.UNIFORM_BATCH
+    assert (
+        ManifoldAttentionMetadataBuilder.get_cudagraph_support(
+            SimpleNamespace(speculative_config=None), None
+        )
+        == AttentionCGSupport.UNIFORM_BATCH
+    )
+    assert (
+        ManifoldAttentionMetadataBuilder.get_cudagraph_support(
+            SimpleNamespace(speculative_config=object()), None
+        )
+        == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    )
 
     dev = _device()
     torch.manual_seed(55)
