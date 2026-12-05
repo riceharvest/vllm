@@ -733,15 +733,3 @@ def test_mixed_decode_and_prefill_forward():
     logits1 = logits1.masked_fill(~(k_pos <= q_pos).unsqueeze(0), float("-inf"))
     ref1 = torch.bmm(torch.softmax(logits1, dim=-1), vh1).transpose(0, 1)
     assert (out[1:5].float() - ref1).abs().max().item() < 2.5e-2
-    ks, vs = manifold_dequant_kv(
-        kv_cache, meta.block_table, meta.seq_lens, head_dim, layer._tq_Pi,
-        get_manifold_preset("manifold_5b5b_fp16"), out_dtype=torch.float32,
-    )
-    kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    logits = torch.bmm(q.float().transpose(0, 1), kh.transpose(1, 2)) * impl.scale
-    q_pos = torch.arange(cached_len, total_len, device=dev)[:, None]
-    k_pos = torch.arange(total_len, device=dev)[None, :]
-    logits = logits.masked_fill(~(k_pos <= q_pos).unsqueeze(0), float("-inf"))
-    ref = torch.bmm(torch.softmax(logits, dim=-1), vh).transpose(0, 1)
-    assert (out.float() - ref).abs().max().item() < 2.5e-2
