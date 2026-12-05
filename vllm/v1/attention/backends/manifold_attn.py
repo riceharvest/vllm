@@ -145,8 +145,8 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
     speculative-verify batches to UNIFORM_SINGLE_TOKEN_DECODE (PIECEWISE) so
     graph capture never bakes a dummy ``seq_len == q_len`` first-chunk branch.
     Pre-allocates the single-layer BF16 continuation scratch buffer at init
-    (requires ``4 * Hk * D * max_model_len`` bytes of headroom, e.g. 1 GiB at
-    262K for Qwen3.8-27B).
+    (``round_up(round_up(max_model_len, block_size), 8192) * 4 * Hk * D`` bytes,
+    e.g. ~1.03 GiB at 262K for Qwen3.8-27B; sits outside ``gpu_memory_utilization``).
     """
 
     @classmethod
@@ -160,13 +160,20 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
         return cls._cudagraph_support
 
     def _reserve_workspace(self) -> None:
-        # Pre-allocate single-layer BF16 continuation scratch at init so it is
-        # never lazily allocated mid-request after workspace lock.
+        # Pre-allocate single-layer BF16 continuation scratch at init when FA
+        # varlen is available and continuation prefill can occur (chunked prefill,
+        # prefix caching, or speculative decode).
         sched_cfg = self.vllm_config.scheduler_config
+        cache_cfg = self.vllm_config.cache_config
         model_cfg = self.vllm_config.model_config
-        if (
+        can_continuation = (
             sched_cfg.enable_chunked_prefill
-            and sched_cfg.max_num_batched_tokens > 16
+            or cache_cfg.enable_prefix_caching
+            or getattr(self.vllm_config, "speculative_config", None) is not None
+        )
+        if (
+            can_continuation
+            and is_flash_attn_varlen_func_available()
             and model_cfg.max_model_len > 0
         ):
             bs = self.kv_cache_spec.block_size
@@ -473,7 +480,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             kv_len = seq_lens_list[r]
 
             if self.sinks is None and (sw is None or sw <= 0) and q_len == kv_len:
-                logger.warning_once(
+                logger.info_once(
                     "ManifoldKV using per-request PyTorch SDPA for first-chunk rows (fa_version=%s).",
                     self.fa_version,
                 )
