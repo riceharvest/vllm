@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.v1.attention.ops.manifold.format import (
     LM_DELTA,
     ManifoldPreset,
@@ -23,6 +24,8 @@ try:
     HAVE_TRITON = True
 except Exception:
     HAVE_TRITON = False
+
+logger = init_logger(__name__)
 
 
 if HAVE_TRITON:
@@ -581,6 +584,10 @@ def manifold_store(
         )
         return
 
+    logger.warning_once(
+        "ManifoldKV store falling back to PyTorch reference (on_gpu=%s, HAVE_TRITON=%s, D=%d).",
+        on_gpu, HAVE_TRITON, D,
+    )
     # CPU reference fallback
     k_codes, k_sc_b = _quantize_rotated_tensor(
         k_rot, preset.k_bits, scale_mode=("unbiased" if preset.k_unbiased else "rms")

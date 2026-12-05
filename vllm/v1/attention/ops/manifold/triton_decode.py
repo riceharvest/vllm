@@ -5,17 +5,18 @@
 Key design:
   - Rotation-invariant attention: <Q, K> = <Q @ R, K @ R> and sum_t p_t V_t = (sum_t p_t V_rot,t) @ R^T.
   - **Unified decode (`Q_LEN = 1`) & speculative verify (`Q_LEN = 2..16`, MTP / DSpark / DFlash)**:
-    folds `M = Q_LEN * NUM_KV_GROUPS` into `BLOCK_M = max(16, next_pow2(M))` so `tl.dot` always lowers
-    to hardware XMX DPAS / TensorCore instructions, loading each KV tile ONCE across all `Q_LEN * G` rows.
+    folds `M = Q_LEN * NUM_KV_GROUPS` into `BLOCK_M = 16` tiles across `grid_m` so `tl.dot` always lowers
+    to hardware XMX DPAS / TensorCore instructions without GRF spilling, loading each KV tile ONCE per M-tile.
   - **4+1 sign-magnitude bit-sliced 5-bit kernel**: 2 coalesced loads (`mag4` + `sgn1`), 16-entry positive
     LUT + sign flip, and only 2 `tl.dot` calls per tile (matching 4b4b speed at 5-bit FP8-beating quality).
-  - **Xe2-tuned tiling**: `TILE_T = 64` (when `block_size % 64 == 0`, else `16`), `num_warps = 8` on XPU.
+  - **Xe2/CUDA tiling**: `TILE_T = 16`, `num_warps = 4`, `grf_mode="256"` on XPU.
 """
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
 
+from vllm.logger import init_logger
 from vllm.v1.attention.ops.manifold.format import (
     ManifoldPreset,
     get_lloyd_max_5b_pos,
@@ -23,6 +24,8 @@ from vllm.v1.attention.ops.manifold.format import (
     slot_offsets,
 )
 from vllm.v1.attention.ops.manifold.triton_store import manifold_dequant_kv
+
+logger = init_logger(__name__)
 
 try:
     import triton
@@ -609,8 +612,8 @@ def _launch_splitk(
     tile_t = 16
     n_warps = 4
 
-    mid_o = torch.zeros((B, q_len, Hq, ns, D), device=q_rot.device, dtype=torch.float32)
-    mid_lse = torch.full((B, q_len, Hq, ns), float("-inf"), device=q_rot.device, dtype=torch.float32)
+    mid_o = torch.empty((B, q_len, Hq, ns, D), device=q_rot.device, dtype=torch.float32)
+    mid_lse = torch.empty((B, q_len, Hq, ns), device=q_rot.device, dtype=torch.float32)
 
     if preset.k_bits == 2:
         cb_k, _ = get_lloyd_max_codebook(2, q_rot.device)
@@ -687,6 +690,7 @@ def manifold_paged_verify_attention(
     scale: float,
     sliding_window: int | None = None,
     sinks: torch.Tensor | None = None,
+    seq_len_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Single-pass Xe2/CUDA Split-K speculative-verify attention for 1 <= q_len <= 16."""
     q_len, Hq, D = query.shape
@@ -694,7 +698,7 @@ def manifold_paged_verify_attention(
     R = R_mat.to(device=query.device, dtype=torch.float32)
     q_rot = torch.matmul(query.float(), R).unsqueeze(0).contiguous()  # (1, q_len, Hq, D)
     bt = block_table_row.unsqueeze(0)
-    sl = torch.tensor([kv_len], device=query.device, dtype=torch.int32)
+    sl = seq_len_tensor if seq_len_tensor is not None else torch.tensor([kv_len], device=query.device, dtype=torch.int32)
     out = _launch_splitk(
         q_rot=q_rot,
         kv_cache=kv_cache,
@@ -740,7 +744,7 @@ def manifold_paged_decode_attention(
         and (D & (D - 1)) == 0
         and preset.k_bits == preset.v_bits
         and (block_size % 16 == 0)
-        and (D >= 128 if preset.k_bits == 5 else D >= 64)
+        and D >= 64
     ):
         assert kv_cache.is_contiguous(), "kv_cache must be contiguous"
         R = R_mat.to(device=query.device, dtype=torch.float32)
@@ -764,7 +768,11 @@ def manifold_paged_decode_attention(
             return out
         return res
 
-    # Exact CPU reference fallback
+    logger.warning_once(
+        "ManifoldKV decode falling back to PyTorch reference (on_gpu=%s, HAVE_TRITON=%s, D=%d, block_size=%d).",
+        on_gpu, HAVE_TRITON, D, block_size,
+    )
+    # Exact CPU/reference fallback
     ks, vs = manifold_dequant_kv(
         kv_cache, block_table, seq_lens, D, R_mat, preset, out_dtype=torch.float32
     )

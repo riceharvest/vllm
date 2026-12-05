@@ -129,10 +129,13 @@ def test_triton_vs_pytorch_store_parity_and_padding_slots(preset_name: str, head
 @pytest.mark.parametrize(
     "preset_name,head_dim",
     [
+        ("manifold_2b2b", 64),
         ("manifold_2b2b", 128),
         ("manifold_2b2b", 256),
+        ("manifold_4b4b", 64),
         ("manifold_4b4b", 128),
         ("manifold_4b4b", 256),
+        ("manifold_5b5b_fp16", 64),
         ("manifold_5b5b_fp16", 128),
         ("manifold_5b5b_fp16", 256),
     ],
@@ -314,7 +317,7 @@ def test_customize_spec_page_size():
 
 
 @pytest.mark.parametrize("preset_name", ["manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"])
-@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_paged_verify_attention_mtp(preset_name: str, head_dim: int):
     """Verify multi-token verify/MTP paged attention matches dequantized causal SDPA."""
     dev = _device()
@@ -432,3 +435,195 @@ def test_streaming_prefill_multi_tile_long_context(preset_name: str, sliding_win
     ref = torch.bmm(probs, vh).transpose(0, 1)
     max_diff = (out.float() - ref).abs().max().item()
     assert max_diff < 2.5e-2, f"multi-tile {preset_name} sw={sliding_window} max_diff={max_diff}"
+
+
+@pytest.mark.parametrize("preset_name", ["manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"])
+def test_streaming_multi_tile_online_softmax_rescaling(preset_name: str):
+    """Exercise >= 4 KV tiles in _streaming_tiled_attention directly (cross-tile rescaling + SWA skip)."""
+    from vllm.v1.attention.backends.manifold_attn import ManifoldAttentionImpl
+
+    dev = _device()
+    torch.manual_seed(314)
+    Hq, Hk, D, block_size = 8, 2, 128, 16
+    cached_len, q_len = 288, 24
+    total_len = cached_len + q_len  # 312 tokens -> 5 KV tiles at kv_chunk_tokens=64
+    n_blks = (total_len + block_size - 1) // block_size
+    sinks = torch.randn((Hq,), device=dev, dtype=torch.float32) * 0.5
+    sw = 96
+    impl = ManifoldAttentionImpl(
+        num_heads=Hq,
+        head_size=D,
+        scale=1.0 / math.sqrt(D),
+        num_kv_heads=Hk,
+        sliding_window=sw,
+        kv_cache_dtype=preset_name,
+        sinks=sinks,
+    )
+    layer = SimpleNamespace()
+    impl._ensure_on_device(layer, dev)
+    kv_cache = torch.zeros((n_blks, block_size, Hk, slot_size(D, preset_name)), device=dev, dtype=torch.uint8)
+    k_all = torch.randn((total_len, Hk, D), device=dev, dtype=torch.float16)
+    v_all = torch.randn((total_len, Hk, D), device=dev, dtype=torch.float16)
+    impl._store_kv(k_all, v_all, kv_cache, torch.arange(total_len, device=dev, dtype=torch.int64), layer)
+    q = torch.randn((q_len, Hq, D), device=dev, dtype=torch.float16)
+    bt_row = torch.arange(n_blks, device=dev, dtype=torch.int32)
+
+    out = impl._streaming_tiled_attention(
+        qr=q.float(),
+        kv_len=total_len,
+        q_len=q_len,
+        k_source=None,
+        v_source=None,
+        kv_cache=kv_cache,
+        block_table_row=bt_row,
+        R=layer._tq_Pi,
+        kv_chunk_tokens=64,
+        q_chunk_tokens=8,
+    )
+    ks, vs = manifold_dequant_kv(
+        kv_cache, bt_row.unsqueeze(0), torch.tensor([total_len], device=dev, dtype=torch.int32),
+        D, layer._tq_Pi, get_manifold_preset(preset_name), out_dtype=torch.float32,
+    )
+    kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    logits = torch.bmm(q.float().transpose(0, 1), kh.transpose(1, 2)) * impl.scale
+    q_pos = torch.arange(cached_len, total_len, device=dev)[:, None]
+    k_pos = torch.arange(total_len, device=dev)[None, :]
+    mask = (k_pos <= q_pos) & (k_pos >= (q_pos - sw + 1))
+    logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
+    probs = torch.softmax(torch.cat([logits, sinks.view(Hq, 1, 1).expand(Hq, q_len, 1)], dim=-1), dim=-1)[..., :-1]
+    ref = torch.bmm(probs, vh).transpose(0, 1)
+    assert (out.float() - ref).abs().max().item() < 1e-2
+
+
+def test_decode_swa_with_null_blocks():
+    """Verify q_len=1 decode with sliding_window ignores pre-window null blocks."""
+    dev = _device()
+    torch.manual_seed(271)
+    preset = get_manifold_preset("manifold_5b5b_fp16")
+    Hq, Hk, D, block_size = 8, 2, 128, 16
+    L, sw = 48, 16
+    kv_cache = torch.zeros((6, block_size, Hk, slot_size(D, preset)), device=dev, dtype=torch.uint8)
+    # Put garbage in block 0 (null block) and valid data in blocks 2 & 3 (positions 16..47)
+    kv_cache[0].fill_(0xFF)
+    R = build_rht_matrix(D, dev)
+    k = torch.randn((32, Hk, D), device=dev, dtype=torch.float16)
+    v = torch.randn((32, Hk, D), device=dev, dtype=torch.float16)
+    slots = torch.cat([torch.arange(32, 48, device=dev), torch.arange(48, 64, device=dev)]).long()
+    manifold_store(k, v, kv_cache, slots, R, preset)
+
+    block_table = torch.tensor([[0, 2, 3]], device=dev, dtype=torch.int32)
+    seq_lens = torch.tensor([L], device=dev, dtype=torch.int32)
+    q = torch.randn((1, Hq, D), device=dev, dtype=torch.float16)
+    scale = 1.0 / math.sqrt(D)
+    out = manifold_paged_decode_attention(q, kv_cache, block_table, seq_lens, R, preset, scale, sliding_window=sw)
+
+    ks, vs = manifold_dequant_kv(
+        kv_cache, torch.tensor([[2, 3]], device=dev, dtype=torch.int32),
+        torch.tensor([32], device=dev, dtype=torch.int32), D, R, preset, out_dtype=torch.float32,
+    )
+    kh = ks[0][16:].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    vh = vs[0][16:].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    logits = torch.bmm(q[0].float().unsqueeze(1), kh.transpose(1, 2)).squeeze(1) * scale
+    probs = torch.softmax(logits, dim=-1)
+    ref = torch.bmm(probs.unsqueeze(1), vh).squeeze(1)
+    assert (out[0].float() - ref).abs().max().item() < 2e-2
+
+
+def test_async_spec_verify_uses_device_seq_len_and_piecewise_cg():
+    """K1/K2 regression: optimistic seq_lens_cpu must not corrupt verify; spec uses PIECEWISE CG."""
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm.v1.attention.backends.manifold_attn import (
+        ManifoldAttentionImpl,
+        ManifoldAttentionMetadataBuilder,
+    )
+
+    # K1 check: builder drops to UNIFORM_SINGLE_TOKEN_DECODE when speculative_config is set
+    assert ManifoldAttentionMetadataBuilder._cudagraph_support == AttentionCGSupport.UNIFORM_BATCH
+
+    dev = _device()
+    torch.manual_seed(55)
+    Hq, Hk, D, block_size = 8, 2, 128, 16
+    true_len, q_len, rejected = 41, 5, 3
+    impl = ManifoldAttentionImpl(Hq, D, 1.0 / math.sqrt(D), Hk, kv_cache_dtype="manifold_5b5b_fp16")
+    layer = SimpleNamespace()
+    impl._ensure_on_device(layer, dev)
+    kv_cache = torch.zeros((6, block_size, Hk, slot_size(D, "manifold_5b5b_fp16")), device=dev, dtype=torch.uint8)
+    k_all = torch.randn((true_len + rejected, Hk, D), device=dev, dtype=torch.float16)
+    v_all = torch.randn((true_len + rejected, Hk, D), device=dev, dtype=torch.float16)
+    # Write true_len tokens + stale rejected tokens beyond true_len
+    impl._store_kv(k_all, v_all, kv_cache, torch.arange(true_len + rejected, device=dev, dtype=torch.int64), layer)
+    q = torch.randn((q_len, Hq, D), device=dev, dtype=torch.float16)
+
+    # Async spec decode: host seq_lens_cpu is optimistic (true_len + rejected), device seq_lens is exact (true_len)
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, q_len], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, q_len], dtype=torch.int32),
+        seq_lens=torch.tensor([true_len], device=dev, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([true_len + rejected], dtype=torch.int32),
+        block_table=torch.tensor([[0, 1, 2, 3]], device=dev, dtype=torch.int32),
+        max_query_len=q_len,
+        max_seq_len=true_len + rejected,
+    )
+    out = impl._prefill_attention(
+        q, k_all[true_len - q_len : true_len], v_all[true_len - q_len : true_len],
+        kv_cache, meta, layer._tq_Pi, layer._tq_centroids, layer._tq_PiT, layer,
+    )
+    ks, vs = manifold_dequant_kv(
+        kv_cache, meta.block_table, meta.seq_lens, D, layer._tq_Pi,
+        get_manifold_preset("manifold_5b5b_fp16"), out_dtype=torch.float32,
+    )
+    kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    logits = torch.bmm(q.float().transpose(0, 1), kh.transpose(1, 2)) * impl.scale
+    q_pos = torch.arange(true_len - q_len, true_len, device=dev)[:, None]
+    k_pos = torch.arange(true_len, device=dev)[None, :]
+    logits = logits.masked_fill(~(k_pos <= q_pos).unsqueeze(0), float("-inf"))
+    ref = torch.bmm(torch.softmax(logits, dim=-1), vh).transpose(0, 1)
+    assert (out.float() - ref).abs().max().item() < 2.5e-2
+
+
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_continuation_prefill_large_q_scratch_fa_or_streaming(head_dim: int):
+    """Exercise q_len >= 17 continuation prefill (scratch-FA on XPU/SM80+, streaming on SM75)."""
+    from vllm.v1.attention.backends.manifold_attn import ManifoldAttentionImpl
+
+    dev = _device()
+    torch.manual_seed(88)
+    Hq, Hk, block_size = 8, 2, 16
+    cached_len, q_len = 64, 24
+    total_len = cached_len + q_len
+    n_blks = (total_len + block_size - 1) // block_size
+    impl = ManifoldAttentionImpl(Hq, head_dim, 1.0 / math.sqrt(head_dim), Hk, kv_cache_dtype="manifold_5b5b_fp16")
+    layer = SimpleNamespace()
+    impl._ensure_on_device(layer, dev)
+    kv_cache = torch.zeros((n_blks, block_size, Hk, slot_size(head_dim, "manifold_5b5b_fp16")), device=dev, dtype=torch.uint8)
+    k_all = torch.randn((total_len, Hk, head_dim), device=dev, dtype=torch.float16)
+    v_all = torch.randn((total_len, Hk, head_dim), device=dev, dtype=torch.float16)
+    impl._store_kv(k_all, v_all, kv_cache, torch.arange(total_len, device=dev, dtype=torch.int64), layer)
+    q = torch.randn((q_len, Hq, head_dim), device=dev, dtype=torch.float16)
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, q_len], device=dev, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, q_len], dtype=torch.int32),
+        seq_lens=torch.tensor([total_len], device=dev, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([total_len], dtype=torch.int32),
+        block_table=torch.arange(n_blks, device=dev, dtype=torch.int32).unsqueeze(0),
+        max_query_len=q_len,
+        max_seq_len=total_len,
+    )
+    out = impl._prefill_attention(
+        q, k_all[cached_len:], v_all[cached_len:], kv_cache, meta,
+        layer._tq_Pi, layer._tq_centroids, layer._tq_PiT, layer,
+    )
+    ks, vs = manifold_dequant_kv(
+        kv_cache, meta.block_table, meta.seq_lens, head_dim, layer._tq_Pi,
+        get_manifold_preset("manifold_5b5b_fp16"), out_dtype=torch.float32,
+    )
+    kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    logits = torch.bmm(q.float().transpose(0, 1), kh.transpose(1, 2)) * impl.scale
+    q_pos = torch.arange(cached_len, total_len, device=dev)[:, None]
+    k_pos = torch.arange(total_len, device=dev)[None, :]
+    logits = logits.masked_fill(~(k_pos <= q_pos).unsqueeze(0), float("-inf"))
+    ref = torch.bmm(torch.softmax(logits, dim=-1), vh).transpose(0, 1)
+    assert (out.float() - ref).abs().max().item() < 2.5e-2

@@ -11,8 +11,8 @@ Bussgang unbiased K and V rescaling):
 
 Works across modern GQA geometries (Qwen3.8-27B / Qwen3.8-Flash-Next D=256,
 Qwen3-8B / Llama-3.1-8B D=128, and models with learned sink logits or sliding
-window attention) on CUDA (fused paged Triton store & split-K decode),
-Intel XPU (Triton XPU), and CPU.
+window attention) on CUDA (fused paged Triton store & split-K decode) and
+Intel XPU (Triton XPU).
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
-from vllm.v1.attention.backend import AttentionType
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 from vllm.v1.attention.backends.fa_utils import (
     flash_attn_varlen_func,
     get_flash_attn_version,
@@ -35,6 +35,7 @@ from vllm.v1.attention.backends.turboquant_attn import (
     TurboQuantAttentionBackend,
     TurboQuantAttentionImpl,
     TurboQuantMetadata,
+    TurboQuantMetadataBuilder,
 )
 from vllm.v1.attention.ops.manifold.format import (
     MANIFOLD_PRESETS,
@@ -110,6 +111,10 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
     def get_impl_cls() -> type["ManifoldAttentionImpl"]:
         return ManifoldAttentionImpl
 
+    @staticmethod
+    def get_builder_cls() -> type["ManifoldAttentionMetadataBuilder"]:
+        return ManifoldAttentionMetadataBuilder
+
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
         return kv_cache_dtype in MANIFOLD_PRESETS
@@ -125,6 +130,25 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
     @classmethod
     def supports_sliding_window(cls) -> bool:
         return True
+
+
+class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
+    """Metadata builder for ManifoldKV.
+
+    Keeps FULL_AND_PIECEWISE for pure decode, and drops speculative-verify
+    batches to UNIFORM_SINGLE_TOKEN_DECODE (PIECEWISE) so graph capture never
+    bakes a dummy ``seq_len == q_len`` first-chunk branch into verify replays.
+    """
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        if getattr(vllm_config, "speculative_config", None) is not None:
+            self._cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+
+    def _reserve_workspace(self) -> None:
+        # ManifoldKV uses its own per-call decode partials and single-layer BF16
+        # scratch buffer rather than TurboQuant's large fp16 continuation buffer.
+        return
 
 
 class ManifoldAttentionImpl(TurboQuantAttentionImpl):
@@ -178,6 +202,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             layer._tq_Pi_half = R.to(torch.float16)
             cb_k, _ = get_lloyd_max_codebook(self.preset.k_bits, device)
             layer._tq_centroids = cb_k
+            layer._mkv_zero_i32 = torch.zeros(1, device=device, dtype=torch.int32)
             layer._tq_cached = True
 
     def _store_kv(
@@ -231,11 +256,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         kv_cache: torch.Tensor,
         block_table_row: torch.Tensor,
         R: torch.Tensor,
+        kv_chunk_tokens: int = 2048,
+        q_chunk_tokens: int = 256,
     ) -> torch.Tensor:
         """O(1)-memory tiled online-softmax attention over (q_chunk, kv_chunk) with zero GQA expansion.
 
-        Streams K/V in tiles of <= 1024 tokens (never materializing full-context K/V or
-        expanding Hk -> Hq), capping transient memory below ~32 MB even at 128K context.
+        Streams K/V in tiles of ``<= kv_chunk_tokens`` (default 2048) and queries in
+        tiles of ``<= q_chunk_tokens`` (default 256), keeping fp32 logit/prob
+        temporaries bounded (~2 MiB * Hq) even at 128K+ context.
         """
         device = qr.device
         Hq, D = self.num_heads, self.head_size
@@ -243,9 +271,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         block_size = kv_cache.shape[1]
         sw = self.sliding_window if (self.sliding_window is not None and self.sliding_window > 0) else 0
 
-        q_chunk = 1024
-        # Tile KV in multiples of block_size (~8192 tokens) in BF16/FP16 XMX/TensorCore
-        kv_chunk_blks = max(1, 8192 // block_size)
+        q_chunk = q_chunk_tokens
+        kv_chunk_blks = max(1, kv_chunk_tokens // block_size)
         kv_chunk = kv_chunk_blks * block_size
 
         work_dtype = torch.bfloat16 if qr.device.type in ("cuda", "xpu") else torch.float32
@@ -305,8 +332,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 q_pos = q_pos_all[qs:qe]
 
                 logits = (
-                    torch.bmm(qc.reshape(Hk, G * qc_len, D), kc_t.transpose(1, 2))
-                    .float()
+                    torch.bmm(qc.float().reshape(Hk, G * qc_len, D), kc_t.float().transpose(1, 2))
                     .view(Hk, G, qc_len, ke - ks)
                     * self.scale
                 )
@@ -413,6 +439,10 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             kv_len = seq_lens_list[r]
 
             if self.sinks is None and (sw is None or sw <= 0) and q_len == kv_len:
+                logger.warning_once(
+                    "ManifoldKV first-chunk prefill falling back to PyTorch SDPA (fa_version=%s).",
+                    self.fa_version,
+                )
                 qr = query[s:e].transpose(0, 1).unsqueeze(0)  # (1, Hq, q_len, D)
                 kr = key[s:e].transpose(0, 1).unsqueeze(0)    # (1, Hk, kv_len, D)
                 vr = value[s:e].transpose(0, 1).unsqueeze(0)
@@ -441,6 +471,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     scale=self.scale,
                     sliding_window=sw,
                     sinks=self.sinks,
+                    seq_len_tensor=attn_metadata.seq_lens[r : r + 1],
                 )
             elif (
                 can_triton
@@ -463,8 +494,13 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 )
                 R_f32 = R.to(device=query.device, dtype=torch.float32)
                 q_rot = torch.matmul(query[s:e].float(), R_f32).to(torch.bfloat16)
-                cu_q = torch.tensor([0, q_len], device=query.device, dtype=torch.int32)
-                cu_k = torch.tensor([0, kv_len], device=query.device, dtype=torch.int32)
+                cu_q = attn_metadata.query_start_loc[r : r + 2] - attn_metadata.query_start_loc[r]
+                zero_1 = (
+                    layer._mkv_zero_i32
+                    if layer is not None and hasattr(layer, "_mkv_zero_i32")
+                    else torch.zeros(1, device=query.device, dtype=torch.int32)
+                )
+                cu_k = torch.cat([zero_1, attn_metadata.seq_lens[r : r + 1]])
                 out_rot = flash_attn_varlen_func(
                     q_rot,
                     k_rot,
@@ -475,9 +511,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     cu_seqlens_k=cu_k,
                     softmax_scale=self.scale,
                     causal=True,
+                    fa_version=self.fa_version,
                 )
                 out_r = torch.matmul(out_rot.float(), R_f32.T.contiguous()).to(query.dtype)
             else:
+                logger.warning_once(
+                    "ManifoldKV prefill using streaming tiled fallback (has_fa=%s, sinks=%s, sw=%s).",
+                    has_fa_varlen, self.sinks is not None, sw,
+                )
                 out_r = self._streaming_tiled_attention(
                     qr=query[s:e].float(),
                     kv_len=kv_len,
