@@ -986,6 +986,7 @@ class Platform:
             cache_config.cache_dtype.startswith("turboquant_")
             or cache_config.cache_dtype == "ultraquant_4bit"
             or cache_config.cache_dtype.startswith("manifold_")
+            or cache_config.cache_dtype == "kivi_2b2b"
         ):
             # TurboQuant, UltraQuant, and ManifoldKV have packed K|V layouts; the standard
             # FullAttentionSpec formula over-sizes them and trips
@@ -1000,7 +1001,10 @@ class Platform:
                 )
 
                 _pack_backend = UltraQuantAttentionBackend
-            elif cache_config.cache_dtype.startswith("manifold_"):
+            elif (
+                cache_config.cache_dtype.startswith("manifold_")
+                or cache_config.cache_dtype == "kivi_2b2b"
+            ):
                 from vllm.v1.attention.backends.manifold_attn import (
                     ManifoldAttentionBackend,
                 )

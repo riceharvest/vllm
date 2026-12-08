@@ -453,6 +453,7 @@ class CommonAttentionMetadata:
     chunks sharing one KV context."""
 
     mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
+    manifold_tail_blk_table: torch.Tensor | None = None
     """PrefixLM bidirectional ranges for multimodal tokens. Maps
     request index to list of (start, end) token position ranges
     where bidirectional attention should apply. None for text-only

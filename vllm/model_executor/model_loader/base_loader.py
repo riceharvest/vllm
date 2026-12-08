@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import os
 import time
 from abc import ABC, abstractmethod
 
@@ -108,6 +109,26 @@ class BaseModelLoader(ABC):
 
             process_weights_after_loading(model, model_config, target_device)
             log_online_quantization_time(vllm_config)
+
+            cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "")
+            if isinstance(cache_dtype, str) and (
+                cache_dtype.startswith("manifold_")
+                or (
+                    cache_dtype.startswith("turboquant_")
+                    and os.environ.get("VLLM_TURBOQUANT_USE_CS", "0") == "1"
+                )
+            ):
+                from vllm.v1.attention.ops.manifold.format import (
+                    attach_manifold_qk_norm_weights,
+                )
+
+                n_qk = attach_manifold_qk_norm_weights(model)
+                if n_qk > 0:
+                    logger.info_once(
+                        "ManifoldKV-v2 attached 0-byte post-RoPE Cauchy-Schwarz "
+                        "preconditioning to %d QK-norm attention layers.",
+                        n_qk,
+                    )
 
             gc.collect()
             torch.accelerator.empty_cache()

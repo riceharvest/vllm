@@ -213,6 +213,35 @@ class KVCacheManager:
             )
             for group in kv_cache_config.kv_cache_groups
         )
+        # ManifoldKV / KIVI BlockPool-backed 64-token BF16 tail blocks per active request
+        self.manifold_tail_blocks_per_req: int = 0
+        self.req_to_tail_blocks: dict[str, list[KVCacheBlock]] = {}
+        try:
+            from vllm.v1.attention.ops.manifold.tail_ring import (
+                compute_bp_tail_layout,
+            )
+
+            for group in kv_cache_config.kv_cache_groups:
+                spec = group.kv_cache_spec
+                sub_specs = (
+                    list(spec.kv_cache_specs.values())
+                    if hasattr(spec, "kv_cache_specs")
+                    else [spec]
+                )
+                for s in sub_specs:
+                    if (
+                        isinstance(s, AttentionSpec)
+                        and getattr(getattr(s, "kv_quant_mode", None), "is_manifold", False)
+                        and s.block_size >= 64
+                        and s.state_content_bytes is not None
+                    ):
+                        k_tail, _ = compute_bp_tail_layout(
+                            s.block_size, s.state_content_bytes, s.head_size
+                        )
+                        if k_tail > self.manifold_tail_blocks_per_req:
+                            self.manifold_tail_blocks_per_req = k_tail
+        except Exception:
+            self.manifold_tail_blocks_per_req = 0
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC
@@ -222,6 +251,12 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+
+    def get_tail_block_ids(self, request_id: str) -> list[int] | None:
+        blks = self.req_to_tail_blocks.get(request_id)
+        if not blks:
+            return None
+        return [b.block_id for b in blks]
 
     @property
     def usage(self) -> float:
@@ -519,6 +554,15 @@ class KVCacheManager:
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
+        need_tail_blocks = (
+            self.manifold_tail_blocks_per_req
+            if (
+                self.manifold_tail_blocks_per_req > 0
+                and request.request_id not in self.req_to_tail_blocks
+            )
+            else 0
+        )
+
         if full_sequence_must_fit:
             # First check and fail if the full request sequence won't fit.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
@@ -534,7 +578,9 @@ class KVCacheManager:
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
             )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
+            required_blocks = (
+                num_blocks_to_allocate + watermark_blocks + need_tail_blocks
+            )
             if required_blocks > self.block_pool.get_num_free_blocks():
                 return None
 
@@ -573,7 +619,9 @@ class KVCacheManager:
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
+        required_blocks = (
+            num_blocks_to_allocate + watermark_blocks + need_tail_blocks
+        )
         if required_blocks > available_blocks:
             # Cannot allocate new blocks
             return None
@@ -598,6 +646,10 @@ class KVCacheManager:
             num_tokens_main_model,
             num_encoder_tokens,
         )
+        if need_tail_blocks > 0:
+            self.req_to_tail_blocks[request.request_id] = (
+                self.block_pool.get_new_blocks(need_tail_blocks)
+            )
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
@@ -627,6 +679,9 @@ class KVCacheManager:
 
         """
         self.coordinator.free(request.request_id)
+        tail_blks = self.req_to_tail_blocks.pop(request.request_id, None)
+        if tail_blks:
+            self.block_pool.free_blocks(tail_blks)
 
     def remove_skipped_blocks(
         self,
@@ -660,7 +715,11 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
-        return self.coordinator.pop_blocks_for_free(request.request_id)
+        blocks = self.coordinator.pop_blocks_for_free(request.request_id)
+        tail_blks = self.req_to_tail_blocks.pop(request.request_id, None)
+        if tail_blks:
+            blocks = list(blocks) + list(tail_blks)
+        return blocks
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.

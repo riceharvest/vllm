@@ -1,34 +1,44 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ManifoldKV packed paged slot format, exact symmetric Lloyd-Max codebooks, and bit-packing.
+"""ManifoldKV-v2 planar head-major paged KV-cache format, codebooks, and bit-packing.
 
-Per-head per-position slot layout in ``kv_cache`` of shape
-``(num_blocks, block_size, num_kv_heads, slot_size)`` (``uint8``):
+Physical vLLM ``kv_cache`` has shape ``(num_blocks, block_size, num_kv_heads, slot_size)``
+(``uint8``), viewed zero-copy as ``(num_blocks * n_sub, num_kv_heads, sub_bytes)`` where
+``sub_blk = dc_subblock_size(block_size)`` (64 for all production block sizes >= 64, or
+16/32 for small unit-test blocks) and ``sub_bytes = sub_blk * slot_size``.
 
-    [ k_codes (D * k_bits // 8 B)
-    | k_sc    (2 B fp16)
-    | v_codes (D * v_bits // 8 B)
-    | v_sc    (2 B fp16)
-    | pad     (0..3 B to 4-byte alignment) ]
+Within each ``(phys_sub, kv_head)`` planar sub-block:
 
-Effective compression vs BF16/FP16 (4*D B/head/tok):
-  - ``manifold_2b2b``:       68 B (D=128, 7.53x) / 132 B (D=256, 7.76x)
-  - ``manifold_4b4b``:      132 B (D=128, 3.88x) / 260 B (D=256, 3.94x)
-  - ``manifold_5b5b_fp16``: 164 B (D=128, 3.12x) / 324 B (D=256, 3.16x)
+    [ k_codes (sub_blk * D * k_bits // 8 B, contiguous [sub_blk, k_pack])
+    | v_codes (sub_blk * D * v_bits // 8 B, contiguous [sub_blk, v_pack])
+    | k_sc    (sub_blk * 2 B uint16: bit 15 = 0-byte DC gate g_t^K, bits 0..14 = FP16 scale)
+    | v_sc    (sub_blk * 2 B uint16: bit 15 = 0-byte DC gate g_t^V, bits 0..14 = FP16 scale)
+    | k_mu    (2*D B fp16 = FP16 rotated sub-block DC mean mu_{b,rot}^K)
+    | v_mu    (2*D B fp16 = FP16 rotated sub-block DC mean mu_{b,rot}^V)
+    | pad     (to 4-byte alignment per token) ]
 
-Bit-packing is LSB-first planar (zero wasted bits):
-  - 2-bit: 4 codes -> 1 byte
-  - 4-bit: 2 codes -> 1 byte
-  - 5-bit: 8 codes -> 5 bytes
+Effective compression vs BF16/FP16 (4*D B/head/tok) at block_size >= 64 (sub_blk = 64):
+  - ``manifold_2b2b``:       76 B (D=128, 6.74x) / 148 B (D=256, 6.92x)
+  - ``manifold_4b4b``:      140 B (D=128, 3.66x) / 276 B (D=256, 3.71x)
+  - ``manifold_5b5b_fp16``: 172 B (D=128, 2.98x) / 340 B (D=256, 3.01x)
+
+All ManifoldKV-v2 geometric mechanisms run natively in-tree:
+  1. Per-sub-block FP16 rotated DC mean (k_mu, v_mu)
+  2. 0-byte sign-bit per-token DC gate g_t packed into bit 15 of the FP16 scale
+  3. Asymmetric scaling: exact finite-D projection scale s_t* = ||y_t||_2^2 / <q_t, y_t> on Keys
+     and MSE-optimal OLS scale <q_t, y_t> / ||q_t||_2^2 on Values (0 extra bits)
+  4. Single frozen Haar-orthogonal rotation Q in O(D) with 0-byte post-RoPE Cauchy-Schwarz
+     preconditioning d_c* = sqrt(bar{g}_k / bar{g}_q) fused into R_k and R_q on QK-norm models
+  5. Exact BF16 attention-sink preservation for positions 0..3 (when no learned sink logit)
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, replace
 
 import torch
 
 # Exact optimal N(0, 1) Lloyd-Max distortion delta_b = E[(Z - Q_b(Z))^2]
-# Used for ManifoldKV-v2 Bussgang unbiased K and V scaling: s_unbiased = s_OLS / (1 - delta_b)
 LM_DELTA: dict[int, float] = {
     2: 0.11748021,
     4: 0.00949700,
@@ -58,6 +68,8 @@ _SYMMETRIC_CB_5: tuple[float, ...] = (
 
 _LM_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
+NUM_EXACT_SINKS = 4
+
 
 @dataclass(frozen=True)
 class ManifoldPreset:
@@ -66,7 +78,10 @@ class ManifoldPreset:
     v_bits: int
     fp16_scales: bool = True
     k_unbiased: bool = True
-    v_unbiased: bool = True
+    v_unbiased: bool = False
+    use_proj_exact: bool = True
+    v_use_proj_exact: bool = False
+    use_dc_gate: bool = True
 
     @property
     def scale_bytes(self) -> int:
@@ -78,9 +93,9 @@ class ManifoldPreset:
 
 
 MANIFOLD_PRESETS: dict[str, ManifoldPreset] = {
-    "manifold_2b2b": ManifoldPreset("manifold_2b2b", k_bits=2, v_bits=2, fp16_scales=True),
-    "manifold_4b4b": ManifoldPreset("manifold_4b4b", k_bits=4, v_bits=4, fp16_scales=True),
-    "manifold_5b5b_fp16": ManifoldPreset("manifold_5b5b_fp16", k_bits=5, v_bits=5, fp16_scales=True),
+    "manifold_2b2b": ManifoldPreset("manifold_2b2b", k_bits=2, v_bits=2),
+    "manifold_4b4b": ManifoldPreset("manifold_4b4b", k_bits=4, v_bits=4),
+    "manifold_5b5b_fp16": ManifoldPreset("manifold_5b5b_fp16", k_bits=5, v_bits=5),
 }
 
 
@@ -91,11 +106,49 @@ def get_manifold_preset(kv_cache_dtype: str) -> ManifoldPreset:
             f"Unknown ManifoldKV dtype {kv_cache_dtype!r}. "
             f"Valid presets: {list(MANIFOLD_PRESETS)}"
         )
-    return MANIFOLD_PRESETS[key]
+    preset = MANIFOLD_PRESETS[key]
+    v_mode = os.environ.get("VLLM_MANIFOLD_VALUE_SCALE", "ols").strip().lower()
+    if v_mode in ("proj", "proj_exact", "s_star"):
+        return replace(preset, v_use_proj_exact=True, v_unbiased=True)
+    return preset
+
+
+def dc_subblock_size(block_size: int) -> int:
+    """Choose planar DC sub-block size dividing ``block_size`` (64 in production)."""
+    if block_size >= 64 and block_size % 64 == 0:
+        return 64
+    if block_size >= 32 and block_size % 32 == 0:
+        return 32
+    if block_size >= 16 and block_size % 16 == 0:
+        return 16
+    return block_size
+
+
+def subblock_layout(
+    head_dim: int, preset: ManifoldPreset, sub_blk: int = 64
+) -> dict[str, tuple[int, int]]:
+    """Return byte ``(start, end)`` offsets inside ONE planar ``(phys_sub, kv_head)`` buffer."""
+    if head_dim % 8 != 0:
+        raise ValueError(f"ManifoldKV requires head_dim % 8 == 0, got {head_dim}")
+    k_pack = (head_dim * preset.k_bits) // 8
+    v_pack = (head_dim * preset.v_bits) // 8
+    o = 0
+    out: dict[str, tuple[int, int]] = {}
+    for name, sz in (
+        ("k_codes", sub_blk * k_pack),
+        ("v_codes", sub_blk * v_pack),
+        ("k_sc", sub_blk * 2),
+        ("v_sc", sub_blk * 2),
+        ("k_mu", head_dim * 2),
+        ("v_mu", head_dim * 2),
+    ):
+        out[name] = (o, o + sz)
+        o += sz
+    return out
 
 
 def slot_offsets(head_dim: int, preset: ManifoldPreset) -> dict[str, tuple[int, int]]:
-    """Return ``(start_byte, end_byte)`` offsets within one per-head slot."""
+    """Legacy per-token offsets (kept for compatibility); planar ops use ``subblock_layout``."""
     if head_dim % 8 != 0:
         raise ValueError(f"ManifoldKV requires head_dim % 8 == 0, got {head_dim}")
     k_cb = (head_dim * preset.k_bits) // 8
@@ -114,13 +167,39 @@ def slot_offsets(head_dim: int, preset: ManifoldPreset) -> dict[str, tuple[int, 
     return out
 
 
-def slot_size(head_dim: int, preset: ManifoldPreset | str) -> int:
-    """Total 4-byte-aligned byte size of one (token, kv_head) slot."""
+def slot_size(head_dim: int, preset: ManifoldPreset | str, block_size: int = 64) -> int:
+    """Total 4-byte-aligned byte size per (token, kv_head) including amortized FP8 DC means."""
     if isinstance(preset, str):
         preset = get_manifold_preset(preset)
-    offs = slot_offsets(head_dim, preset)
-    raw = offs["v_sc"][1]
-    return ((raw + 3) // 4) * 4
+    sub_blk = dc_subblock_size(block_size)
+    layout = subblock_layout(head_dim, preset, sub_blk=sub_blk)
+    raw_sub = layout["v_mu"][1]
+    per_tok = (raw_sub + sub_blk - 1) // sub_blk
+    return ((per_tok + 3) // 4) * 4
+
+
+def subblock_has_dc_space(
+    head_dim: int, preset: ManifoldPreset, sub_blk: int, slot_bytes: int
+) -> bool:
+    """Check whether ``sub_blk * slot_bytes`` holds planar codes, scales, and FP8 DC means."""
+    return sub_blk * slot_bytes >= subblock_layout(head_dim, preset, sub_blk=sub_blk)["v_mu"][1]
+
+
+def pack_scale_gate_u16(sc: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Pack positive FP16 scale (bits 0..14) + 1-bit DC gate (bit 15) into uint16."""
+    sc_f16 = sc.abs().clamp(0.0, 65504.0).to(torch.float16).contiguous()
+    sc_i32 = sc_f16.view(torch.int16).to(torch.int32) & 0x7FFF
+    g_mask = gate.to(torch.int32) << 15
+    return (sc_i32 | g_mask).to(torch.int16).view(torch.uint16)
+
+
+def unpack_scale_gate_u16(u16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unpack ``(positive_fp32_scale, float32_gate_0_or_1)`` from uint16."""
+    ui = u16.contiguous().view(torch.int16).to(torch.int32)
+    gate = ((ui >> 15) & 1).to(torch.float32)
+    mag_i16 = (ui & 0x7FFF).to(torch.int16)
+    sc = mag_i16.view(torch.float16).float()
+    return sc, gate
 
 
 def get_lloyd_max_codebook(
@@ -146,23 +225,68 @@ def get_lloyd_max_codebook(
 
 
 def build_rht_matrix(head_dim: int, device: torch.device | str, seed: int = 1337) -> torch.Tensor:
-    """Build orthonormal Randomized Hadamard Transform matrix ``R = diag(xi) @ H_D``.
-
-    Applying ``x @ R`` flips input signs by deterministic Rademacher ``xi in {-1, +1}^D``
-    before the orthonormal Sylvester Hadamard transform ``H_D``, preventing DC or periodic
-    channel outliers from piling into Walsh coordinate 0.
-    Inverse transform is ``y @ R.T``.
-    """
+    """Build deterministic frozen Haar-orthogonal rotation matrix ``Q in O(D)``."""
     if head_dim <= 0 or (head_dim & (head_dim - 1)) != 0:
         raise ValueError(f"ManifoldKV requires power-of-two head_dim, got {head_dim}")
-    H = torch.tensor([[1.0]], dtype=torch.float32)
-    while H.shape[0] < head_dim:
-        H = torch.cat([torch.cat([H, H], 1), torch.cat([H, -H], 1)], 0)
-    H = H * (head_dim ** -0.5)
     g = torch.Generator(device="cpu").manual_seed(seed + head_dim)
-    xi = torch.randint(0, 2, (head_dim,), generator=g, dtype=torch.float32) * 2.0 - 1.0
-    R = xi.unsqueeze(1) * H
-    return R.to(device=torch.device(device), dtype=torch.float32).contiguous()
+    M = torch.randn((head_dim, head_dim), generator=g, dtype=torch.float64)
+    Q, R = torch.linalg.qr(M)
+    signs = torch.sign(torch.diag(R))
+    signs[signs == 0] = 1.0
+    Q = Q * signs.unsqueeze(0)
+    return Q.to(device=torch.device(device), dtype=torch.float32).contiguous()
+
+
+def _rope_pair_rms(g: torch.Tensor, rotary_dim: int) -> torch.Tensor:
+    out = g.detach().float().abs().clone()
+    if rotary_dim > 0:
+        half = rotary_dim // 2
+        g0 = g.detach().float()[:half]
+        g1 = g.detach().float()[half:rotary_dim]
+        bar = torch.sqrt(0.5 * (g0 * g0 + g1 * g1))
+        out[:half] = bar
+        out[half:rotary_dim] = bar
+    return out
+
+
+def compute_postrope_cs_precond(
+    k_norm_w: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    rotary_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact 0-byte post-RoPE Cauchy-Schwarz diagonal preconditioner
+    ``d_q = sqrt(bar{g}_k / bar{g}_q)`` and ``d_k_inv = 1 / d_q`` so
+    ``<(d_q * q) R, (d_k_inv * k) R> = <q, k>`` identically for every RoPE angle."""
+    bar_gk = _rope_pair_rms(k_norm_w, rotary_dim)
+    bar_gq = _rope_pair_rms(q_norm_w, rotary_dim)
+    d_q = torch.sqrt(bar_gk.clamp_min(1e-6) / bar_gq.clamp_min(1e-6)).clamp(0.25, 4.0)
+    d_k_inv = torch.where(bar_gk > 1e-8, 1.0 / d_q, torch.zeros_like(d_q))
+    return d_q, d_k_inv
+
+
+def attach_manifold_qk_norm_weights(model: torch.nn.Module) -> int:
+    """Attach ``(k_norm.weight, q_norm.weight, rotary_dim)`` to every Attention layer
+    whose parent module defines QK-norm, enabling zero-overhead fused post-RoPE
+    Cauchy-Schwarz preconditioning across all QK-norm architectures."""
+    attached = 0
+    for mod in model.modules():
+        attn = getattr(mod, "attn", None)
+        k_norm = getattr(mod, "k_norm", None)
+        q_norm = getattr(mod, "q_norm", None)
+        if attn is None or k_norm is None or q_norm is None:
+            continue
+        kw = getattr(k_norm, "weight", None)
+        qw = getattr(q_norm, "weight", None)
+        if kw is None or qw is None:
+            continue
+        D = getattr(attn, "head_size", kw.numel())
+        if kw.numel() != D or qw.numel() != D:
+            continue
+        rotary_emb = getattr(mod, "rotary_emb", None)
+        rotary_dim = getattr(rotary_emb, "rotary_dim", D) if rotary_emb is not None else D
+        attn._mkv_qk_norm = (kw.detach(), qw.detach(), int(rotary_dim))
+        attached += 1
+    return attached
 
 
 def get_lloyd_max_5b_pos(device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
@@ -174,12 +298,7 @@ def get_lloyd_max_5b_pos(device: torch.device | str) -> tuple[torch.Tensor, torc
 
 
 def pack_bits(codes: torch.Tensor, bits: int) -> torch.Tensor:
-    """Pack integer codes ``[..., D]`` (``D % 8 == 0``) into ``[..., D * bits // 8]`` uint8.
-
-    5-bit uses 4+1 sign-magnitude bit-sliced layout (0 extra bytes):
-      bytes [0 .. D//2 - 1]         : mag4 (2x 4-bit magnitude indices 0..15 per byte)
-      bytes [D//2 .. 5*D//8 - 1]    : sgn1 (8x 1-bit sign flags per byte, 1 = negative)
-    """
+    """Pack integer codes ``[..., D]`` (``D % 8 == 0``) into ``[..., D * bits // 8]`` uint8."""
     c = codes.to(torch.uint8)
     *lead, D = c.shape
     if bits == 2:

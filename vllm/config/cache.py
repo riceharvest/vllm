@@ -54,6 +54,7 @@ CacheDType = Literal[
     "manifold_2b2b",
     "manifold_4b4b",
     "manifold_5b5b_fp16",
+    "kivi_2b2b",
     "int4_per_token_head",
     "int8_per_token_head",
     "fp8_per_token_head",

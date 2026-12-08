@@ -152,7 +152,9 @@ class XPUPlatform(Platform):
         if kv_cache_dtype is not None and kv_cache_dtype.startswith("turboquant_"):
             logger.info_once("Using TurboQuant attention backend.")
             return AttentionBackendEnum.TURBOQUANT.get_path()
-        if kv_cache_dtype is not None and kv_cache_dtype.startswith("manifold_"):
+        if kv_cache_dtype is not None and (
+            kv_cache_dtype.startswith("manifold_") or kv_cache_dtype == "kivi_2b2b"
+        ):
             logger.info_once("Using ManifoldKV attention backend.")
             return AttentionBackendEnum.MANIFOLD_KV.get_path()
 

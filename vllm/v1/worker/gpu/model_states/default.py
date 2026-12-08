@@ -63,8 +63,16 @@ class DefaultModelState(ModelState):
         self.mm_pruner = maybe_create_mm_pruner(
             self.model_config, model, self.rope_state, encoder_cache
         )
+        # ManifoldKV / KIVI BlockPool-backed 64-token BF16 tail block IDs per request
+        self._manifold_req_tail_blocks: dict[str, list[int]] = {}
+        self._manifold_tail_blk_cpu: torch.Tensor | None = None
+        self._manifold_tail_blk_gpu: torch.Tensor | None = None
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if getattr(new_req_data, "tail_block_ids", None):
+            self._manifold_req_tail_blocks[new_req_data.req_id] = list(
+                new_req_data.tail_block_ids
+            )
         if self.rope_state is not None:
             assert new_req_data.prefill_token_ids is not None
             # `prompt_embeds` is a passthrough modality with no grid info, but
@@ -82,6 +90,7 @@ class DefaultModelState(ModelState):
             self.prompt_embeds_state.add_request(req_index, new_req_data)
 
     def remove_request(self, req_id: str) -> None:
+        self._manifold_req_tail_blocks.pop(req_id, None)
         if self.prompt_embeds_state is not None:
             self.prompt_embeds_state.remove_request(req_id)
 
@@ -210,6 +219,31 @@ class DefaultModelState(ModelState):
                 mm_features=self.encoder_cache.mm_features,
                 sliding_window=self.model_config.get_sliding_window(),
             )
+        manifold_tail_blk_table: torch.Tensor | None = None
+        if not for_capture and self._manifold_req_tail_blocks:
+            max_tail_cols = 8
+            if (
+                self._manifold_tail_blk_cpu is None
+                or self._manifold_tail_blk_cpu.shape[0] < num_reqs
+            ):
+                cap_r = max(self.max_num_reqs + 64, num_reqs + 64)
+                self._manifold_tail_blk_cpu = torch.zeros(
+                    (cap_r, max_tail_cols), dtype=torch.int32
+                )
+                self._manifold_tail_blk_gpu = torch.zeros(
+                    (cap_r, max_tail_cols), dtype=torch.int32, device=self.device
+                )
+            cpu_buf = self._manifold_tail_blk_cpu[:num_reqs]
+            cpu_buf.zero_()
+            for r_i, r_id in enumerate(input_batch.req_ids[:num_reqs]):
+                tids = self._manifold_req_tail_blocks.get(r_id)
+                if tids:
+                    n_c = min(len(tids), max_tail_cols)
+                    for c_i in range(n_c):
+                        cpu_buf[r_i, c_i] = tids[c_i]
+            self._manifold_tail_blk_gpu[:num_reqs].copy_(cpu_buf, non_blocking=True)
+            manifold_tail_blk_table = self._manifold_tail_blk_gpu[:num_reqs]
+
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -234,5 +268,6 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            manifold_tail_blk_table=manifold_tail_blk_table,
         )
         return attn_metadata

@@ -675,6 +675,9 @@ class GPUModelRunner(
 
         # Request states.
         self.requests: dict[str, CachedRequestState] = {}
+        self.req_tail_block_ids: dict[str, list[int]] = {}
+        self._manifold_tail_blk_cpu: torch.Tensor | None = None
+        self._manifold_tail_blk_gpu: torch.Tensor | None = None
         # NOTE(rob): num_prompt_logprobs only includes reqs
         # that are currently in the prefill phase.
         self.num_prompt_logprobs: dict[str, int] = {}
@@ -1179,6 +1182,7 @@ class GPUModelRunner(
             req_state = self.requests.pop(req_id, None)
             self._on_request_state_removed(req_id, req_state)
             self.num_prompt_logprobs.pop(req_id, None)
+            self.req_tail_block_ids.pop(req_id, None)
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
@@ -1282,6 +1286,8 @@ class GPUModelRunner(
                 lora_request=new_req_data.lora_request,
             )
             self.requests[req_id] = req_state
+            if new_req_data.tail_block_ids:
+                self.req_tail_block_ids[req_id] = list(new_req_data.tail_block_ids)
             self.late_interaction_runner.register_request(req_id, pooling_params)
 
             if sampling_params and sampling_params.prompt_logprobs is not None:
@@ -1421,6 +1427,13 @@ class GPUModelRunner(
                 # The request is resumed from preemption.
                 # Replace the existing block IDs with the new ones.
                 req_state.block_ids = new_block_ids
+                if (
+                    req_data.resumed_tail_block_ids
+                    and req_id in req_data.resumed_tail_block_ids
+                ):
+                    self.req_tail_block_ids[req_id] = list(
+                        req_data.resumed_tail_block_ids[req_id]
+                    )
 
             if req_index is None:
                 # The request is not in the persistent batch.
@@ -2389,6 +2402,33 @@ class GPUModelRunner(
                 self.input_batch.replayssm_decode_base_cpu_tensor[:num_reqs_padded]
             )
 
+        manifold_tail_blk_table = None
+        if self.req_tail_block_ids:
+            max_tail_cols = 8
+            if (
+                self._manifold_tail_blk_cpu is None
+                or self._manifold_tail_blk_cpu.shape[0] < num_reqs_padded
+            ):
+                cap_r = max(self.max_num_reqs + 64, num_reqs_padded + 64)
+                self._manifold_tail_blk_cpu = torch.zeros(
+                    (cap_r, max_tail_cols), dtype=torch.int32, pin_memory=self.pin_memory
+                )
+                self._manifold_tail_blk_gpu = torch.zeros(
+                    (cap_r, max_tail_cols), dtype=torch.int32, device=self.device
+                )
+            cpu_buf = self._manifold_tail_blk_cpu[:num_reqs_padded]
+            cpu_buf.zero_()
+            for r_i, r_id in enumerate(self.input_batch.req_ids):
+                tids = self.req_tail_block_ids.get(r_id)
+                if tids:
+                    n_c = min(len(tids), max_tail_cols)
+                    for c_i in range(n_c):
+                        cpu_buf[r_i, c_i] = tids[c_i]
+            self._manifold_tail_blk_gpu[:num_reqs_padded].copy_(
+                cpu_buf, non_blocking=True
+            )
+            manifold_tail_blk_table = self._manifold_tail_blk_gpu[:num_reqs_padded]
+
         cm_base = CommonAttentionMetadata(
             query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
             query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],
@@ -2406,6 +2446,7 @@ class GPUModelRunner(
             positions=self.positions[:num_tokens_padded],
             mm_req_doc_ranges=req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
+            manifold_tail_blk_table=manifold_tail_blk_table,
         )
 
         if self.dcp_world_size > 1:

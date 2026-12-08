@@ -61,6 +61,7 @@ class KVQuantMode(IntEnum):
     MANIFOLD_2B2B = 12
     MANIFOLD_5B5B_FP16 = 13
     MANIFOLD_4B4B = 14
+    KIVI_2B2B = 15
 
     @property
     def is_per_token_head(self) -> bool:
@@ -93,11 +94,12 @@ class KVQuantMode(IntEnum):
 
     @property
     def is_manifold(self) -> bool:
-        """True for any ManifoldKV quantization mode."""
+        """True for any ManifoldKV (or in-tree KIVI baseline) quantization mode."""
         return self in (
             KVQuantMode.MANIFOLD_2B2B,
             KVQuantMode.MANIFOLD_4B4B,
             KVQuantMode.MANIFOLD_5B5B_FP16,
+            KVQuantMode.KIVI_2B2B,
         )
 
 
@@ -120,7 +122,9 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode[kv_cache_dtype.upper()]
     if kv_cache_dtype == "ultraquant_4bit":
         return KVQuantMode.ULTRAQUANT_4BIT
-    if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("manifold_"):
+    if isinstance(kv_cache_dtype, str) and (
+        kv_cache_dtype.startswith("manifold_") or kv_cache_dtype == "kivi_2b2b"
+    ):
         return KVQuantMode[kv_cache_dtype.upper()]
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"):
         return KVQuantMode.FP8_PER_TENSOR

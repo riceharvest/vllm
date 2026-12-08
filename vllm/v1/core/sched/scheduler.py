@@ -1502,6 +1502,9 @@ class Scheduler(SchedulerInterface):
                     req_to_new_blocks[req.request_id].get_block_ids(),
                     req._all_token_ids,
                     uses_mrope=self.model_uses_mrope,
+                    tail_block_ids=self.kv_cache_manager.get_tail_block_ids(
+                        req.request_id
+                    ),
                 )
                 for req in scheduled_new_reqs
             ]
@@ -1511,6 +1514,9 @@ class Scheduler(SchedulerInterface):
                     req,
                     req_to_new_blocks[req.request_id].get_block_ids(),
                     uses_mrope=self.model_uses_mrope,
+                    tail_block_ids=self.kv_cache_manager.get_tail_block_ids(
+                        req.request_id
+                    ),
                 )
                 for req in scheduled_new_reqs
             ]
@@ -1817,6 +1823,14 @@ class Scheduler(SchedulerInterface):
                 req.num_output_tokens + req.num_output_placeholders
             )
 
+        resumed_tail_block_ids: dict[str, list[int]] | None = None
+        if resumed_req_ids and self.kv_cache_manager.manifold_tail_blocks_per_req > 0:
+            resumed_tail_block_ids = {}
+            for req_id in resumed_req_ids:
+                tids = self.kv_cache_manager.get_tail_block_ids(req_id)
+                if tids:
+                    resumed_tail_block_ids[req_id] = tids
+
         return CachedRequestData(
             req_ids=req_ids,
             resumed_req_ids=resumed_req_ids,
@@ -1825,6 +1839,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids=new_block_ids,
             num_computed_tokens=num_computed_tokens,
             num_output_tokens=num_output_tokens,
+            resumed_tail_block_ids=resumed_tail_block_ids,
         )
 
     def _reject_on_encoder_cache_embed_mismatch(
