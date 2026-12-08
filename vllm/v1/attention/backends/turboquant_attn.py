@@ -19,6 +19,7 @@ Per-head per-position slot layout:
 import contextlib
 import functools
 import math
+import os
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -470,6 +471,20 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
 
             c_sorted, _ = layer._tq_centroids.sort()
             layer._tq_midpoints = (c_sorted[:-1] + c_sorted[1:]) / 2
+            layer._tq_cs_dk_inv = None
+            layer._tq_cs_dq = None
+            if os.environ.get("VLLM_TURBOQUANT_USE_CS", "0") == "1":
+                qk_norm = getattr(layer, "_mkv_qk_norm", None)
+                if qk_norm is not None:
+                    from vllm.v1.attention.ops.manifold.format import (
+                        compute_postrope_cs_precond,
+                    )
+                    kw, qw, rotary_dim = qk_norm
+                    dq, dk_inv = compute_postrope_cs_precond(
+                        kw.to(device), qw.to(device), rotary_dim
+                    )
+                    layer._tq_cs_dk_inv = dk_inv.view(1, 1, D)
+                    layer._tq_cs_dq = dq.view(1, 1, D)
             layer._tq_cached = True
 
     def _max_capture_batch_size(self) -> int:
@@ -518,6 +533,9 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
 
         k = key[:N].view(N, self.num_kv_heads, self.head_size)
         v = value[:N].view(N, self.num_kv_heads, self.head_size)
+        dk_inv = getattr(layer, "_tq_cs_dk_inv", None)
+        if dk_inv is not None:
+            k = (k.float() * dk_inv).to(k.dtype)
         # (B, H, N, C) -> (B, N, H, C) for TQ kernels
         kv_cache = kv_cache.transpose(1, 2)
         self._store_kv(k, v, kv_cache, slot_mapping, layer)
@@ -562,6 +580,10 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         tq_layer: Any = layer
         device = q.device
         self._ensure_on_device(tq_layer, device)
+        dq = getattr(tq_layer, "_tq_cs_dq", None)
+        dk_inv = getattr(tq_layer, "_tq_cs_dk_inv", None)
+        if dq is not None:
+            q = (q.float() * dq).to(q.dtype)
         Pi = tq_layer._tq_Pi
         PiT = tq_layer._tq_PiT
         centroids = tq_layer._tq_centroids
@@ -581,6 +603,8 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             # Pure prefill batch
             k = key[:N].view(N, self.num_kv_heads, self.head_size)
             v = value[:N].view(N, self.num_kv_heads, self.head_size)
+            if dk_inv is not None:
+                k = (k.float() * dk_inv).to(k.dtype)
             attn_out = self._prefill_attention(
                 q,
                 k,
@@ -651,6 +675,8 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             )
             k = key[:N].view(N, self.num_kv_heads, self.head_size)
             v = value[:N].view(N, self.num_kv_heads, self.head_size)
+            if dk_inv is not None:
+                k = (k.float() * dk_inv).to(k.dtype)
             attn_out[num_decode_tokens:] = self._prefill_attention(
                 q[num_decode_tokens:],
                 k[num_decode_tokens:],
